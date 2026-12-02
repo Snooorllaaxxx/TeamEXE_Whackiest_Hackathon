@@ -1,6 +1,9 @@
 fastapi[standard]
+uvicorn[standard]
+pydantic
 python-dotenv
 httpx
 google-genai
 elevenlabs
 ddgs
+exa-py
