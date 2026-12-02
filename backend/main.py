@@ -17,6 +17,7 @@ try:
         DEFAULT_ELEVENLABS_VOICE_ID,
         answer_followup_chat,
         generate_voice_audio,
+        get_gemini_status,
         synthesize_audit,
     )
     from backend.filter import (
@@ -48,6 +49,7 @@ except ImportError:
         DEFAULT_ELEVENLABS_VOICE_ID,
         answer_followup_chat,
         generate_voice_audio,
+        get_gemini_status,
         synthesize_audit,
     )
     from filter import (
@@ -93,7 +95,7 @@ app.add_middleware(
 _CACHE_FILE = Path(__file__).resolve().parent / ".audit_cache.json"
 _CACHE_TTL_SECONDS = 86400.0
 _CACHE_MAX_ENTRIES = 100
-_CACHE_VERSION = "v7"
+_CACHE_VERSION = "v8"
 
 _AMAZON_ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})", re.IGNORECASE)
 _FLIPKART_ITM_RE = re.compile(r"/p/(itm[a-z0-9]+)", re.IGNORECASE)
@@ -190,8 +192,14 @@ _load_disk_cache()
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "service": "groundtruth-backend-v2.1"}
+def health() -> dict[str, object]:
+    return {
+        "status": "ok",
+        "service": "groundtruth-backend-v2.2",
+        "cache_version": _CACHE_VERSION,
+        "exa_configured": bool(os.getenv("EXA_API_KEY", "").strip()),
+        **get_gemini_status(),
+    }
 
 
 @app.post("/audit", response_model=AuditResponse)

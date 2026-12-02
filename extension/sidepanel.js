@@ -608,17 +608,22 @@
   }
 
   function renderCrossStoreRatings(stores, priceVerdict, storeReviewSummary) {
-    // Strictly show ONLY stores that have a verified numeric star rating (1.0..5.0)
-    const ratedStores = (Array.isArray(stores) ? stores : []).filter(
-      (st) =>
-        st &&
+    // Show current store (if rated) AND all competing stores with a rating, price, or review snippet
+    const visibleStores = (Array.isArray(stores) ? stores : []).filter((st) => {
+      if (!st || !st.store_name) return false;
+      const hasRating =
         typeof st.rating === "number" &&
         Number.isFinite(st.rating) &&
         st.rating >= 1 &&
-        st.rating <= 5
-    );
+        st.rating <= 5;
+      const hasPrice = Boolean(st.price_display && String(st.price_display).trim());
+      const hasSnippet = Boolean(st.review_snippet && String(st.review_snippet).trim().length >= 15);
+      return hasRating || hasPrice || hasSnippet;
+    });
 
-    el.storesVerifiedBadge.textContent = `${ratedStores.length} rated`;
+    const otherCount = visibleStores.filter((st) => !/\(current\)/i.test(String(st.store_name || ""))).length;
+    el.storesVerifiedBadge.textContent =
+      otherCount > 0 ? `${otherCount} other seller${otherCount === 1 ? "" : "s"}` : `${visibleStores.length} listed`;
     const reviewSum = String(storeReviewSummary || "").trim();
     if (el.storeReviewSummary) {
       el.storeReviewSummary.textContent = reviewSum;
@@ -627,16 +632,16 @@
     el.priceVerdictText.textContent = String(priceVerdict || "");
     el.storeComparisonsList.textContent = "";
 
-    if (ratedStores.length === 0) {
+    if (visibleStores.length === 0) {
       const p = document.createElement("p");
       p.className = "meta-caption";
       p.textContent =
-        "No online retailers exposed verified star ratings for this exact model.";
+        "No competing online retailers were matched for this exact model.";
       el.storeComparisonsList.appendChild(p);
       return;
     }
 
-    ratedStores.forEach((st) => {
+    visibleStores.forEach((st) => {
       const card = document.createElement("article");
       const isCurrent = /\(current\)/i.test(String(st.store_name || ""));
       card.className = isCurrent ? "store-card store-card-current" : "store-card";
@@ -658,24 +663,36 @@
       const metrics = document.createElement("div");
       metrics.className = "store-metrics";
 
-      const ratingWrap = document.createElement("span");
-      ratingWrap.className = "store-stars-wrap";
-      const starGlyphs = document.createElement("span");
-      starGlyphs.className = "star-glyphs";
-      starGlyphs.setAttribute("aria-hidden", "true");
-      starGlyphs.textContent = formatVisualStars(st.rating);
-      const starNum = document.createElement("span");
-      starNum.className = "store-stars";
-      starNum.textContent = `${Number(st.rating).toFixed(1)}/5`;
-      ratingWrap.append(starGlyphs, starNum);
+      const hasRating =
+        typeof st.rating === "number" &&
+        Number.isFinite(st.rating) &&
+        st.rating >= 1 &&
+        st.rating <= 5;
+      if (hasRating) {
+        const ratingWrap = document.createElement("span");
+        ratingWrap.className = "store-stars-wrap";
+        const starGlyphs = document.createElement("span");
+        starGlyphs.className = "star-glyphs";
+        starGlyphs.setAttribute("aria-hidden", "true");
+        starGlyphs.textContent = formatVisualStars(st.rating);
+        const starNum = document.createElement("span");
+        starNum.className = "store-stars";
+        starNum.textContent = `${Number(st.rating).toFixed(1)}/5`;
+        ratingWrap.append(starGlyphs, starNum);
 
-      if (typeof st.review_count === "number" && st.review_count > 0) {
-        const countEl = document.createElement("span");
-        countEl.className = "store-review-count";
-        countEl.textContent = `(${st.review_count.toLocaleString()} ratings)`;
-        ratingWrap.appendChild(countEl);
+        if (typeof st.review_count === "number" && st.review_count > 0) {
+          const countEl = document.createElement("span");
+          countEl.className = "store-review-count";
+          countEl.textContent = `(${st.review_count.toLocaleString()} ratings)`;
+          ratingWrap.appendChild(countEl);
+        }
+        metrics.appendChild(ratingWrap);
+      } else {
+        const noRate = document.createElement("span");
+        noRate.className = "store-review-count";
+        noRate.textContent = "Matched listing & buyer snippet";
+        metrics.appendChild(noRate);
       }
-      metrics.appendChild(ratingWrap);
 
       if (st.price_display && !/^check\s+price$/i.test(String(st.price_display).trim())) {
         const price = document.createElement("span");

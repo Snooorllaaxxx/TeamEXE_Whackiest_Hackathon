@@ -66,6 +66,16 @@ GEMINI_MODEL_CANDIDATES: tuple[str, ...] = tuple(
     )
 )
 _WORKING_GEMINI_MODEL: str | None = None
+_DISCOVERED_GEMINI_MODELS: list[str] = []
+_LAST_GEMINI_ERROR: str = ""
+
+
+def get_gemini_status() -> dict[str, Any]:
+    return {
+        "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "active_gemini_model": _WORKING_GEMINI_MODEL,
+        "last_gemini_error": _LAST_GEMINI_ERROR[:180],
+    }
 
 ELEVENLABS_MODEL_ID = "eleven_flash_v2_5"
 ELEVENLABS_OUTPUT_FORMAT = "mp3_44100_128"
@@ -156,8 +166,14 @@ _BAD_TITLE_START_RE = re.compile(
     r"these\b|those\b|users?\b|owners?\b|people\b|buyers?\b|reviewers?\b|"
     r"after\b|been\b|using\b|bought\b|got\b|had\b|just\b|honestly\b|overall\b|"
     r"very\b|really\b|so\b|also\b|however\b|although\b|if\s+you\b|don'?t\b|"
+    r"the\s+\d+\s+|top\s+\d+\b|\d+\s+best\b|\d+\s+biggest\b|"
     r"good\s+product|nice\s+product|great\s+product|bad\s+product|awesome\s+product|"
     r"worth\s+it|love\s+this|hate\s+this|best\s+product|worst\s+product|[1-5](?:\.[0-9])?/5)",
+    re.IGNORECASE,
+)
+
+_SKU_NOISE_TITLE_RE = re.compile(
+    r"\b(?:\d+gb|\d+tb|unlocked|iron\s+gray|phantom\s+black|midnight|starlight)\b|\(",
     re.IGNORECASE,
 )
 
@@ -341,6 +357,7 @@ def _normalize_feature_title(
         or "..." in cleaned
         or "http" in cleaned.lower()
         or bool(_BAD_TITLE_START_RE.search(cleaned))
+        or bool(_SKU_NOISE_TITLE_RE.search(cleaned))
         or words[-1].lower().strip("-.,") in _DANGLING_TITLE_END_WORDS
     )
 
@@ -380,18 +397,44 @@ def _get_category_profile(category: str) -> dict[str, str]:
     return _CATEGORY_PROFILES["general_goods"]
 
 
+async def _discover_available_flash_models(client: genai.Client) -> list[str]:
+    """If configured candidates return 404 on a user's API key, discover live Flash models once."""
+    global _DISCOVERED_GEMINI_MODELS
+    if _DISCOVERED_GEMINI_MODELS:
+        return list(_DISCOVERED_GEMINI_MODELS)
+    found: list[str] = []
+    try:
+        pager = await client.aio.models.list()
+        async for m in pager:
+            raw_name = str(getattr(m, "name", "") or "").replace("models/", "").strip()
+            actions = [str(a).lower() for a in (getattr(m, "supported_actions", None) or [])]
+            if not raw_name.startswith("gemini-"):
+                continue
+            if actions and not any("generatecontent" in a for a in actions):
+                continue
+            low = raw_name.lower()
+            if any(skip in low for skip in ("tts", "image", "embedding", "live", "omni", "vision", "audio", "exp", "1.0", "1.5")):
+                continue
+            if "flash" in low or "hydrogen" in low:
+                found.append(raw_name)
+    except Exception as exc:
+        logger.debug("Gemini model discovery failed: %s", exc)
+    # Prefer newest stable flash / flash-lite models first
+    found.sort(key=lambda n: (0 if "lite" in n else 1, n), reverse=True)
+    _DISCOVERED_GEMINI_MODELS = found[:4]
+    return list(_DISCOVERED_GEMINI_MODELS)
+
+
 async def _generate_with_model_fallback(
     client: genai.Client,
     contents: str,
     config: types.GenerateContentConfig,
 ) -> Any:
-    global _WORKING_GEMINI_MODEL
+    global _WORKING_GEMINI_MODEL, _LAST_GEMINI_ERROR
 
     ordered: list[str] = []
-    if _WORKING_GEMINI_MODEL:
-        ordered.append(_WORKING_GEMINI_MODEL)
-    for m in GEMINI_MODEL_CANDIDATES:
-        if m not in ordered:
+    for m in (_WORKING_GEMINI_MODEL, *GEMINI_MODEL_CANDIDATES, *_DISCOVERED_GEMINI_MODELS):
+        if m and m not in ordered:
             ordered.append(m)
 
     last_exc: Exception | None = None
@@ -403,12 +446,32 @@ async def _generate_with_model_fallback(
                 config=config,
             )
             _WORKING_GEMINI_MODEL = model_id
+            _LAST_GEMINI_ERROR = ""
             return response
         except Exception as exc:
             last_exc = exc
+            _LAST_GEMINI_ERROR = f"{model_id}: {type(exc).__name__}: {exc}"
             logger.warning("Gemini model '%s' failed: %s", model_id, exc)
             if _WORKING_GEMINI_MODEL == model_id:
                 _WORKING_GEMINI_MODEL = None
+
+    # Dynamic discovery fallback if static model IDs were unavailable for this API key
+    discovered = await _discover_available_flash_models(client)
+    for model_id in discovered:
+        if model_id in ordered:
+            continue
+        try:
+            response = await client.aio.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=config,
+            )
+            _WORKING_GEMINI_MODEL = model_id
+            _LAST_GEMINI_ERROR = ""
+            return response
+        except Exception as exc:
+            last_exc = exc
+            _LAST_GEMINI_ERROR = f"{model_id}: {type(exc).__name__}: {exc}"
 
     if last_exc is not None:
         raise last_exc
@@ -744,20 +807,26 @@ def _build_store_comparisons(
         url = str(item.get("url") or "").strip()
         if not store or not url.startswith("http"):
             continue
-        rating_val = item.get("rating")
-        if not isinstance(rating_val, (int, float)) or not (1.0 <= float(rating_val) <= 5.0):
-            continue
+        raw_rating = item.get("rating")
+        rating_val = (
+            round(float(raw_rating), 1)
+            if isinstance(raw_rating, (int, float)) and 1.0 <= float(raw_rating) <= 5.0
+            else None
+        )
         p_val = item.get("price_inr")
         p_disp = str(item.get("price_display") or "").strip()
         rev_cnt = item.get("review_count")
-        snippet = str(item.get("snippet") or "").strip()[:160]
+        snippet = str(item.get("snippet") or "").strip()[:180]
+        # Keep competing retailers whenever they have ANY verified rating, price, or review snippet!
+        if rating_val is None and not p_disp and len(snippet) < 20:
+            continue
         is_marketplace = store.lower() in {"amazon.in", "amazon.com", "flipkart"}
         offers.append(
             PriceOffer(
                 store_name=store,
                 price_inr=float(p_val) if isinstance(p_val, (int, float)) else None,
                 price_display=p_disp or "",
-                rating=round(float(rating_val), 1),
+                rating=rating_val,
                 review_count=int(rev_cnt) if isinstance(rev_cnt, int) and rev_cnt > 0 else None,
                 trust_tier="Check Seller" if is_marketplace else "Verified Retailer",
                 review_snippet=snippet,
@@ -775,23 +844,21 @@ def _build_store_comparisons(
             and req.price_inr - float(p_val) > best_savings
         ):
             best_savings = req.price_inr - float(p_val)
-            cheaper_note = (
-                f"₹{int(round(best_savings)):,} cheaper on {store} "
-                f"(★ {round(float(rating_val), 1)}/5)"
-            )
+            star_txt = f" (★ {rating_val}/5)" if rating_val else ""
+            cheaper_note = f"₹{int(round(best_savings)):,} cheaper on {store}{star_txt}"
 
     if cheaper_note:
         return offers, cheaper_note
-    if len(offers) > 1:
+    competing = [o for o in offers if "(Current)" not in o.store_name]
+    if competing:
         summary_bits = [
-            f"{o.store_name.replace(' (Current)', '')} {o.rating:.1f}★"
-            for o in offers[:3]
-            if o.rating
+            f"{o.store_name} {o.rating:.1f}★" if o.rating else f"{o.store_name}"
+            for o in competing[:3]
         ]
-        return offers, f"Verified ratings across {len(offers)} sellers: {' · '.join(summary_bits)}."
+        return offers, f"Also available on {', '.join(summary_bits)} — compare ratings & reviews below."
     if len(offers) == 1:
-        return offers, "Only this store exposed a verified star rating for the exact model."
-    return offers, "No competing stores exposed verified star ratings for this exact model."
+        return offers, "Only this store listing was matched for the exact model."
+    return offers, "No competing store listings were matched for this exact model."
 
 
 def _build_audit_prompt(
@@ -1532,14 +1599,12 @@ async def _generate_audit_json_with_fallback(
     contents: str,
     config: types.GenerateContentConfig,
 ) -> dict[str, Any]:
-    """Call Gemini models in priority order and retry next model if HTTP fails or JSON is invalid."""
-    global _WORKING_GEMINI_MODEL
+    """Call Gemini models in priority order (+ dynamic discovery on 404) and parse JSON."""
+    global _WORKING_GEMINI_MODEL, _LAST_GEMINI_ERROR
 
     ordered: list[str] = []
-    if _WORKING_GEMINI_MODEL:
-        ordered.append(_WORKING_GEMINI_MODEL)
-    for m in GEMINI_MODEL_CANDIDATES:
-        if m not in ordered:
+    for m in (_WORKING_GEMINI_MODEL, *GEMINI_MODEL_CANDIDATES, *_DISCOVERED_GEMINI_MODELS):
+        if m and m not in ordered:
             ordered.append(m)
 
     last_exc: Exception | None = None
@@ -1555,12 +1620,36 @@ async def _generate_audit_json_with_fallback(
                 raise RuntimeError(f"Empty response from {model_id}")
             parsed = _extract_json_object(raw_text)
             _WORKING_GEMINI_MODEL = model_id
+            _LAST_GEMINI_ERROR = ""
             return parsed
         except Exception as exc:
             last_exc = exc
+            _LAST_GEMINI_ERROR = f"{model_id}: {type(exc).__name__}: {exc}"
             logger.warning("Gemini JSON audit failed on '%s': %s", model_id, exc)
             if _WORKING_GEMINI_MODEL == model_id:
                 _WORKING_GEMINI_MODEL = None
+
+    discovered = await _discover_available_flash_models(client)
+    for model_id in discovered:
+        if model_id in ordered:
+            continue
+        try:
+            response = await client.aio.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=config,
+            )
+            raw_text = _extract_non_thought_text(response)
+            if not raw_text.strip():
+                raise RuntimeError(f"Empty response from {model_id}")
+            parsed = _extract_json_object(raw_text)
+            _WORKING_GEMINI_MODEL = model_id
+            _LAST_GEMINI_ERROR = ""
+            return parsed
+        except Exception as exc:
+            last_exc = exc
+            _LAST_GEMINI_ERROR = f"{model_id}: {type(exc).__name__}: {exc}"
+            logger.warning("Discovered Gemini model '%s' failed: %s", model_id, exc)
 
     if last_exc is not None:
         raise last_exc

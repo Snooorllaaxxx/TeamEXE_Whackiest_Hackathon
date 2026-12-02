@@ -2,6 +2,7 @@ import asyncio
 import html
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -30,17 +31,28 @@ REDDIT_COMMENTS_URL = "https://www.reddit.com/comments/{post_id}.json"
 REDDIT_USER_ABOUT_URL = "https://www.reddit.com/user/{author}/about.json"
 HN_ALGOLIA_URL = "https://hn.algolia.com/api/v1/search"
 STACKEXCHANGE_SEARCH_URL = "https://api.stackexchange.com/2.3/search/advanced"
+EXA_SEARCH_URL = "https://api.exa.ai/search"
 
+# Note: Arctic Shift rejects 'permalink' in fields (HTTP 400); canonical URLs are built from subreddit+id+link_id
 COMMENT_FIELDS = (
-    "id,body,score,created_utc,permalink,subreddit,author,link_id,parent_id,controversiality"
+    "id,body,score,created_utc,subreddit,author,link_id,parent_id,controversiality"
 )
 POST_FIELDS = (
-    "id,title,selftext,score,num_comments,created_utc,permalink,subreddit,author"
+    "id,title,selftext,score,num_comments,created_utc,subreddit,author"
 )
-USER_AGENT = "GroundTruth-ConsumerAudit/2.1 (by /u/groundtruth_audit)"
-REQUEST_TIMEOUT_SECONDS = 6.0
+USER_AGENT = "GroundTruth-ConsumerAudit/2.2 (by /u/groundtruth_audit)"
+REQUEST_TIMEOUT_SECONDS = 6.5
 DDGS_TIMEOUT_SECONDS = 7.5
-AUTHOR_TIMEOUT_SECONDS = 2.8
+AUTHOR_TIMEOUT_SECONDS = 3.0
+
+_ARCTIC_SEM: asyncio.Semaphore | None = None
+
+
+def _get_arctic_sem() -> asyncio.Semaphore:
+    global _ARCTIC_SEM
+    if _ARCTIC_SEM is None:
+        _ARCTIC_SEM = asyncio.Semaphore(2)
+    return _ARCTIC_SEM
 
 # Strict Reddit discussion URL validation: MUST contain /r/{sub}/comments/{post_id}/...
 _VALID_REDDIT_URL_RE = re.compile(
@@ -624,8 +636,66 @@ async def _ddgs_search_safe(
     return []
 
 
+async def _exa_search(
+    client: httpx.AsyncClient,
+    query: str,
+    *,
+    num_results: int = 8,
+    include_domains: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
+    max_characters: int = 450,
+) -> list[dict[str, Any]]:
+    """Lightweight Exa REST search (reliable on cloud datacenter IPs when EXA_API_KEY is set)."""
+    api_key = os.getenv("EXA_API_KEY", "").strip()
+    if not api_key or not (query or "").strip():
+        return []
+    body: dict[str, Any] = {
+        "query": query.strip(),
+        "type": "auto",
+        "numResults": num_results,
+        "contents": {"highlights": {"maxCharacters": max_characters}},
+    }
+    if include_domains:
+        body["includeDomains"] = include_domains
+    if exclude_domains:
+        body["excludeDomains"] = exclude_domains
+    try:
+        resp = await client.post(
+            EXA_SEARCH_URL,
+            headers={"x-api-key": api_key, "Content-Type": "application/json"},
+            json=body,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+        if resp.status_code != 200:
+            return []
+        raw_results = resp.json().get("results") or []
+        rows: list[dict[str, Any]] = []
+        for item in raw_results:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url.startswith("http"):
+                continue
+            highlights = item.get("highlights") or []
+            snippet = (
+                " ".join(str(h).strip() for h in highlights if str(h).strip())
+                if isinstance(highlights, list) and highlights
+                else str(item.get("text") or "").strip()
+            )
+            rows.append(
+                {
+                    "href": url,
+                    "title": str(item.get("title") or "").strip(),
+                    "body": re.sub(r"\s+", " ", snippet)[:max_characters],
+                }
+            )
+        return rows
+    except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
+        return []
+
+
 # =========================================================================
-# Source 1: Arctic Shift + Reddit Public JSON + DDGS Reddit Engine
+# Source 1: Arctic Shift + Exa + DDGS Reddit Engine
 # =========================================================================
 async def _arctic_get_json(
     client: httpx.AsyncClient,
@@ -633,20 +703,22 @@ async def _arctic_get_json(
     params: dict[str, Any],
     timeout: float = REQUEST_TIMEOUT_SECONDS,
 ) -> Any:
-    """GET Arctic Shift endpoint with a single fast retry on transient 422/5xx overload."""
+    """GET Arctic Shift endpoint with concurrency throttling and retry on transient 422/5xx."""
+    sem = _get_arctic_sem()
     for attempt in range(2):
         try:
-            resp = await client.get(url, params=params, timeout=timeout)
+            async with sem:
+                resp = await client.get(url, params=params, timeout=timeout)
             if resp.status_code == 200:
                 return resp.json()
             if resp.status_code in {422, 429, 502, 503, 504} and attempt == 0:
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.5)
                 continue
             logger.debug("Arctic Shift HTTP %s for %s", resp.status_code, url)
             return None
         except (httpx.HTTPError, ValueError, asyncio.TimeoutError) as exc:
             if attempt == 0:
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.35)
                 continue
             logger.debug("Arctic Shift request failed (%s): %s", url, exc)
             return None
@@ -657,34 +729,32 @@ async def _fetch_arctic_posts(
     client: httpx.AsyncClient,
     query: str,
     subreddit: str,
-    limit: int = 10,
+    limit: int = 8,
 ) -> list[dict[str, Any]]:
-    """Query Arctic Shift /api/posts/search within a subreddit (full-text query -> title fallback)."""
+    """Query Arctic Shift /api/posts/search using indexed `query` param and valid fields."""
     q = query.strip()
     sub = subreddit.strip()
     if not q or not sub:
         return []
-    for param_key in ("query", "title"):
-        payload = await _arctic_get_json(
-            client,
-            ARCTIC_SHIFT_POSTS_URL,
-            {
-                "subreddit": sub,
-                param_key: q,
-                "after": "2023-01-01",
-                "limit": limit,
-                "sort": "desc",
-                "fields": POST_FIELDS,
-            },
-        )
-        rows = (
-            payload.get("data", [])
-            if isinstance(payload, dict)
-            else (payload if isinstance(payload, list) else [])
-        )
-        if isinstance(rows, list) and rows:
-            return rows
-    return []
+    payload = await _arctic_get_json(
+        client,
+        ARCTIC_SHIFT_POSTS_URL,
+        {
+            "subreddit": sub,
+            "query": q,
+            "after": "2025-01-01",
+            "limit": limit,
+            "sort": "desc",
+            "fields": POST_FIELDS,
+        },
+        timeout=8.0,
+    )
+    rows = (
+        payload.get("data", [])
+        if isinstance(payload, dict)
+        else (payload if isinstance(payload, list) else [])
+    )
+    return rows if isinstance(rows, list) else []
 
 
 async def _fetch_reddit_public_posts(
@@ -1048,11 +1118,16 @@ async def _fetch_reddit_source(
     target_subs = _select_target_subreddits(clean_product, title, bullets, product_category)
     now_ts = time.time()
 
-    # Step 1: Discover Reddit posts & comments across Arctic Shift, Reddit JSON, and DDGS in parallel!
-    arctic_post_subs = target_subs[:4]
-    arctic_comment_subs = target_subs[:3]
+    # Step 1: Discover Reddit posts via Arctic Shift (/api/posts/search), Exa (cloud-IP safe), & DDGS!
+    arctic_post_subs = target_subs[:3]
     discovery_tasks: list[Any] = [
-        _fetch_reddit_public_posts(client, short_query, limit=15),
+        _exa_search(
+            client,
+            f"{short_query} review pros cons problems",
+            num_results=10,
+            include_domains=["reddit.com"],
+            max_characters=400,
+        ),
         _ddgs_search_safe(
             f"site:reddit.com {short_query}",
             max_results=10,
@@ -1065,13 +1140,10 @@ async def _fetch_reddit_source(
         ),
     ]
     for sub in arctic_post_subs:
-        discovery_tasks.append(_fetch_arctic_posts(client, arctic_query, sub, limit=10))
-    for sub in arctic_comment_subs:
-        discovery_tasks.append(_fetch_arctic_comments_by_subreddit(client, sub, arctic_query))
+        discovery_tasks.append(_fetch_arctic_posts(client, arctic_query, sub, limit=8))
 
     discovery_results = await asyncio.gather(*discovery_tasks, return_exceptions=True)
     arctic_post_start = 3
-    arctic_comment_start = arctic_post_start + len(arctic_post_subs)
 
     # Deduplicated discovered posts: post_id -> dict
     posts_by_id: dict[str, dict[str, Any]] = {}
@@ -1127,11 +1199,8 @@ async def _fetch_reddit_source(
         elif existing and not existing["selftext"] and selftext.strip():
             existing["selftext"] = re.sub(r"\s+", " ", selftext).strip()
 
-    # Ingest Reddit public JSON + Arctic Shift native post objects
-    native_batches = [discovery_results[0]] + list(
-        discovery_results[arctic_post_start:arctic_comment_start]
-    )
-    for batch in native_batches:
+    # Ingest Arctic Shift native post objects
+    for batch in discovery_results[arctic_post_start:]:
         if not isinstance(batch, list):
             continue
         for post in batch:
@@ -1147,14 +1216,14 @@ async def _fetch_reddit_source(
                 score=_safe_int(post.get("score"), 1),
                 num_comments=_safe_int(post.get("num_comments"), 0),
                 created_utc=_safe_float(post.get("created_utc"), now_ts),
-                source_rank_bonus=2.0,
+                source_rank_bonus=2.5,
             )
 
-    # Ingest DDGS Reddit search rows (both site:reddit.com and plain yahoo)
-    for ddgs_batch in (discovery_results[1], discovery_results[2]):
-        if not isinstance(ddgs_batch, list):
+    # Ingest Exa + DDGS Reddit search rows -> we fetch full comment trees from Arctic Shift below!
+    for web_batch in (discovery_results[0], discovery_results[1], discovery_results[2]):
+        if not isinstance(web_batch, list):
             continue
-        for idx, row in enumerate(ddgs_batch):
+        for idx, row in enumerate(web_batch):
             if not isinstance(row, dict):
                 continue
             url = str(row.get("href") or row.get("url") or "").strip()
@@ -1181,16 +1250,15 @@ async def _fetch_reddit_source(
                 score=8,
                 num_comments=10,
                 created_utc=now_ts,
-                source_rank_bonus=max(0.0, 1.5 - idx * 0.15),
+                source_rank_bonus=max(0.0, 2.0 - idx * 0.15),
             )
 
-    # If still 0 posts and query had 4 words, try a broader 3-word Arctic Shift + Reddit JSON pass
-    if not posts_by_id and broader_query != short_query:
-        retry_tasks = [
-            _fetch_reddit_public_posts(client, broader_query, limit=12),
-            *[_fetch_arctic_posts(client, broader_query, sub, limit=8) for sub in target_subs[:3]],
-        ]
-        retry_batches = await asyncio.gather(*retry_tasks, return_exceptions=True)
+    # If still 0 posts and query had >2 words, retry Arctic Shift with broader model query
+    if not posts_by_id and broader_query != arctic_query:
+        retry_batches = await asyncio.gather(
+            *[_fetch_arctic_posts(client, broader_query, sub, limit=6) for sub in target_subs[:2]],
+            return_exceptions=True,
+        )
         for batch in retry_batches:
             if not isinstance(batch, list):
                 continue
@@ -1225,12 +1293,7 @@ async def _fetch_reddit_source(
 
     unified_items: list[dict[str, Any]] = []
 
-    # Include direct Arctic Shift subreddit comment hits (captures reviews inside megathreads)
-    for batch in discovery_results[arctic_comment_start:]:
-        if isinstance(batch, list):
-            unified_items.extend(batch)
-
-    # Step 2: Fetch comment trees (Arctic Shift t3_ + Reddit JSON fallback) in parallel
+    # Step 2: Fetch full comment trees from Arctic Shift (link_id=t3_<post_id>) in parallel
     if selected_posts:
         tree_results = await asyncio.gather(
             *[
@@ -1306,19 +1369,6 @@ async def _fetch_reddit_source(
                         "is_alternative_thread": post["is_alt"],
                     }
                 )
-
-    # Step 3: If Reddit comment yield is low, query Arctic Shift comment search directly
-    if len(unified_items) < 6:
-        sub_comment_results = await asyncio.gather(
-            *[
-                _fetch_arctic_comments_by_subreddit(client, sub, broader_query)
-                for sub in target_subs[:3]
-            ],
-            return_exceptions=True,
-        )
-        for batch in sub_comment_results:
-            if isinstance(batch, list):
-                unified_items.extend(batch)
 
     return unified_items
 
@@ -1581,9 +1631,9 @@ async def _fetch_quora_and_forums_source(
     core_tokens: list[str],
     variant_tokens: list[str],
 ) -> list[dict[str, Any]]:
-    """Fetch human reviews from Quora, reputed review forums, and comparison threads."""
+    """Fetch human reviews from Quora, reputed review forums, and comparison/alternative threads."""
     short_q = " ".join(clean_product.split()[:4])
-    quora_rows, forum_rows, vs_rows = await asyncio.gather(
+    tasks: list[Any] = [
         _ddgs_search_safe(
             f"{short_q} quora review worth buying",
             max_results=6,
@@ -1599,11 +1649,25 @@ async def _fetch_quora_and_forums_source(
             max_results=6,
             backends=("duckduckgo", "yahoo", "bing"),
         ),
-        return_exceptions=True,
-    )
+        _exa_search(
+            client,
+            f"{short_q} long term review pros cons problems",
+            num_results=6,
+            exclude_domains=list(_STORE_SKIP_HOSTS) + ["reddit.com"],
+            max_characters=420,
+        ),
+        _exa_search(
+            client,
+            f"{short_q} vs best alternatives instead of",
+            num_results=6,
+            exclude_domains=list(_STORE_SKIP_HOSTS),
+            max_characters=420,
+        ),
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
 
     all_rows: list[tuple[dict[str, Any], bool]] = []
-    for batch, is_alt_batch in ((quora_rows, False), (forum_rows, False), (vs_rows, True)):
+    for batch, is_alt_batch in zip(results, (False, False, True, False, True)):
         if isinstance(batch, list):
             for r in batch:
                 if isinstance(r, dict):
@@ -2405,16 +2469,27 @@ async def fetch_cross_store_bundle(
     async with httpx.AsyncClient(
         headers={"User-Agent": USER_AGENT}, timeout=REQUEST_TIMEOUT_SECONDS
     ) as client:
-        # Always look up the same product directly on Amazon + Flipkart (except the page we are on),
-        # in parallel with the generic multi-retailer price/rating query.
+        # Target DIFFERENT retail platforms than the one the user is currently viewing!
+        other_retailer_domains = [
+            d
+            for d in allowed_map
+            if not (norm_current and (norm_current == d or norm_current.endswith(f".{d}")))
+        ]
         marketplace_hosts = [
             h
             for h in ("amazon.in", "flipkart.com")
-            if h in allowed_map
-            and not (norm_current and (norm_current == h or norm_current.endswith(f".{h}")))
+            if h in other_retailer_domains
         ]
         search_jobs: list[Any] = [
-            _ddgs_search_safe(price_q, max_results=10, backends=("yahoo", "duckduckgo", "bing"))
+            _ddgs_search_safe(price_q, max_results=10, backends=("yahoo", "duckduckgo", "bing")),
+            # Cloud-IP-safe Exa search strictly targeting competing retailers (Flipkart/Amazon/Croma/etc.)
+            _exa_search(
+                client,
+                f"{product} price rating customer reviews",
+                num_results=8,
+                include_domains=other_retailer_domains[:8],
+                max_characters=420,
+            ),
         ]
         for host in marketplace_hosts:
             search_jobs.append(
@@ -2484,7 +2559,7 @@ async def fetch_cross_store_bundle(
             if _has_model_prefix_conflict(f"{combined} {url}", eff_variants):
                 continue
             p_match = compute_product_match(f"{combined} {url}", eff_core, eff_variants)
-            if p_match < 0.42:
+            if p_match < 0.36:
                 continue
 
             is_non_product = _is_non_product_store_url(url)
