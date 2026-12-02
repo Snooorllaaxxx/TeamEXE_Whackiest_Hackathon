@@ -141,10 +141,13 @@
     tabPanelClaims: document.getElementById("tab-panel-claims"),
     tabPanelSimilar: document.getElementById("tab-panel-similar"),
     tabPanelSources: document.getElementById("tab-panel-sources"),
+    appreciateSummaryText: document.getElementById("appreciate-summary-text"),
+    complaintSummaryText: document.getElementById("complaint-summary-text"),
     prosList: document.getElementById("pros-list"),
     consList: document.getElementById("cons-list"),
     storeRatingsCard: document.getElementById("store-ratings-card"),
     storesVerifiedBadge: document.getElementById("stores-verified-badge"),
+    storeReviewSummary: document.getElementById("store-review-summary"),
     priceVerdictText: document.getElementById("price-verdict-text"),
     storeComparisonsList: document.getElementById("store-comparisons-list"),
     sellerNameText: document.getElementById("seller-name-text"),
@@ -163,6 +166,7 @@
     telVerified: document.getElementById("tel-verified"),
     telAuthors: document.getElementById("tel-authors"),
     sourceBreakdownMeta: document.getElementById("source-breakdown-meta"),
+    spamFilterMeta: document.getElementById("spam-filter-meta"),
     verifiedSourcesList: document.getElementById("verified-sources-list"),
   };
 
@@ -569,6 +573,25 @@
         card.appendChild(detail);
       }
 
+      const platforms = Array.isArray(pt.platforms) ? pt.platforms.filter(Boolean) : [];
+      if (platforms.length > 0) {
+        const metaRow = document.createElement("div");
+        metaRow.className = "platform-row";
+        platforms.slice(0, 4).forEach((plat) => {
+          const tag = document.createElement("span");
+          tag.className = "platform-tag";
+          tag.textContent = String(plat);
+          metaRow.appendChild(tag);
+        });
+        if (typeof pt.mention_count === "number" && pt.mention_count >= 2) {
+          const cnt = document.createElement("span");
+          cnt.className = "platform-count";
+          cnt.textContent = `${pt.mention_count} sources`;
+          metaRow.appendChild(cnt);
+        }
+        card.appendChild(metaRow);
+      }
+
       const citations = Array.isArray(pt.citations) ? pt.citations : [];
       if (citations.length > 0) {
         const row = document.createElement("div");
@@ -584,7 +607,7 @@
     });
   }
 
-  function renderCrossStoreRatings(stores, priceVerdict) {
+  function renderCrossStoreRatings(stores, priceVerdict, storeReviewSummary) {
     // Strictly show ONLY stores that have a verified numeric star rating (1.0..5.0)
     const ratedStores = (Array.isArray(stores) ? stores : []).filter(
       (st) =>
@@ -596,6 +619,11 @@
     );
 
     el.storesVerifiedBadge.textContent = `${ratedStores.length} rated`;
+    const reviewSum = String(storeReviewSummary || "").trim();
+    if (el.storeReviewSummary) {
+      el.storeReviewSummary.textContent = reviewSum;
+      el.storeReviewSummary.classList.toggle("hidden", !reviewSum);
+    }
     el.priceVerdictText.textContent = String(priceVerdict || "");
     el.storeComparisonsList.textContent = "";
 
@@ -656,6 +684,13 @@
         metrics.appendChild(price);
       }
       card.appendChild(metrics);
+
+      if (st.review_snippet && !isCurrent) {
+        const snip = document.createElement("p");
+        snip.className = "store-snippet";
+        snip.textContent = String(st.review_snippet);
+        card.appendChild(snip);
+      }
 
       if (st.url && isSafeHttpUrl(st.url) && !isCurrent) {
         const a = document.createElement("a");
@@ -918,11 +953,25 @@
         card.appendChild(relRow);
       }
 
+      if (alt.best_for) {
+        const bf = document.createElement("p");
+        bf.className = "alt-best-for";
+        bf.textContent = `Best for: ${String(alt.best_for)}`;
+        card.appendChild(bf);
+      }
+
       if (alt.why_community_prefers_it) {
         const reason = document.createElement("p");
         reason.className = "alt-reason";
         reason.textContent = String(alt.why_community_prefers_it);
         card.appendChild(reason);
+      }
+
+      if (alt.tradeoff) {
+        const tr = document.createElement("p");
+        tr.className = "alt-tradeoff";
+        tr.textContent = `Tradeoff: ${String(alt.tradeoff)}`;
+        card.appendChild(tr);
       }
 
       // Community proof citations (only shown when genuinely mentioned in scraped sources)
@@ -985,6 +1034,20 @@
     if (sb.stores) parts.push(`Store Reviews: ${sb.stores}`);
     el.sourceBreakdownMeta.textContent =
       parts.length > 0 ? parts.join(" · ") : "Verified genuine owner sources";
+
+    if (el.spamFilterMeta) {
+      const removed = Number(tel.spam_removed || 0);
+      const sReasons = Array.isArray(tel.spam_reasons) ? tel.spam_reasons.filter(Boolean) : [];
+      if (removed > 0) {
+        el.spamFilterMeta.textContent =
+          `Spam filter removed ${removed} bot/spam post${removed === 1 ? "" : "s"}` +
+          (sReasons.length > 0 ? ` (${sReasons.join(", ")})` : "");
+        el.spamFilterMeta.classList.remove("hidden");
+      } else {
+        el.spamFilterMeta.textContent = "";
+        el.spamFilterMeta.classList.add("hidden");
+      }
+    }
 
     el.verifiedSourcesList.textContent = "";
     if (items.length === 0) {
@@ -1147,14 +1210,24 @@
     }
     el.productMeta.textContent = metaParts.join(" · ");
 
-    // Tab 1: Overview (Pros, Cons, Verified Cross-Store Star Ratings, Seller Reliability)
+    // Tab 1: Overview (Users Appreciate, Users Complain, Cross-Store Ratings & Reviews, Seller)
+    const appSum = String(audit.appreciate_summary || "").trim();
+    if (el.appreciateSummaryText) {
+      el.appreciateSummaryText.textContent = appSum;
+      el.appreciateSummaryText.classList.toggle("hidden", !appSum);
+    }
+    const compSum = String(audit.complaint_summary || "").trim();
+    if (el.complaintSummaryText) {
+      el.complaintSummaryText.textContent = compSum;
+      el.complaintSummaryText.classList.toggle("hidden", !compSum);
+    }
     renderCitedPoints(el.prosList, audit.pros, "pro");
     renderCitedPoints(el.consList, audit.cons, "con");
     const stores =
       Array.isArray(audit.store_comparisons) && audit.store_comparisons.length > 0
         ? audit.store_comparisons
         : audit.price_comparison;
-    renderCrossStoreRatings(stores, audit.price_safety_verdict);
+    renderCrossStoreRatings(stores, audit.price_safety_verdict, audit.store_review_summary);
     renderSellerReliability(audit.seller_safety);
 
     // Tab 2: Claims

@@ -681,6 +681,7 @@ def prefilter_community_evidence(
             "author_karma": item.get("author_karma"),
             "author_post_count": item.get("author_post_count"),
             "subreddit_diversity": item.get("subreddit_diversity"),
+            "posting_burst": bool(item.get("posting_burst", False)),
         }
 
         key = _dedup_key(normalized["text"])
@@ -695,10 +696,102 @@ def prefilter_community_evidence(
     return ranked[:40], scanned
 
 
+def metadata_spam_reasons(item: dict[str, Any]) -> list[str]:
+    """Return human-readable reasons why a discussion looks bot/spam/astroturf-like.
+
+    Uses account metadata (age, karma, post volume, subreddit diversity, burst posting)
+    and discussion signals (upvotes, reply interactions). Only Reddit items carry author
+    metadata; items whose author could not be checked are NOT penalized here.
+    """
+    if str(item.get("source") or "") != "reddit":
+        return []
+
+    reasons: list[str] = []
+    author = str(item.get("author") or "").strip().lower()
+    age = item.get("account_age_days")
+    age_exact = bool(item.get("account_age_is_exact", False))
+    karma = item.get("author_karma")
+    post_count = item.get("author_post_count")
+    sub_div = item.get("subreddit_diversity")
+    score_val = int(item.get("score") or 0)
+    disagree_n = int(item.get("disagreeing_replies") or 0)
+
+    if author == "automoderator" or re.search(r"(?:^|[_-])bot$|bot\d*$", author):
+        reasons.append("bot-like account")
+
+    if item.get("posting_burst") and (
+        (isinstance(karma, (int, float)) and karma < 100)
+        or (isinstance(sub_div, (int, float)) and sub_div <= 2)
+        or (age_exact and isinstance(age, (int, float)) and age < 90)
+    ):
+        reasons.append("burst posting")
+
+    if (
+        age_exact
+        and isinstance(age, (int, float))
+        and age < 14
+        and (karma is None or karma < 25)
+    ):
+        reasons.append("brand-new throwaway account")
+
+    if (
+        isinstance(karma, (int, float))
+        and isinstance(post_count, (int, float))
+        and karma < 5
+        and post_count >= 15
+    ):
+        reasons.append("high volume, near-zero karma")
+
+    if (
+        sub_div == 1
+        and isinstance(post_count, (int, float))
+        and post_count >= 15
+        and isinstance(karma, (int, float))
+        and karma < 100
+    ):
+        reasons.append("single-subreddit promo pattern")
+
+    if score_val <= -3:
+        reasons.append("heavily downvoted")
+
+    if item.get("reply_agreement") == "disputed" and disagree_n >= 2 and score_val <= 2:
+        reasons.append("disputed by thread replies")
+
+    return reasons
+
+
+def apply_metadata_spam_filter(
+    candidates: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Stage 2 hard filter: drop spam/bot-like discussions using author + interaction metadata.
+
+    Returns (kept_items, removed_count, summarized_reasons e.g. ['3 burst posting']).
+    """
+    kept: list[dict[str, Any]] = []
+    reason_counts: dict[str, int] = {}
+    removed = 0
+    for item in candidates:
+        reasons = metadata_spam_reasons(item)
+        if reasons:
+            removed += 1
+            for r in reasons:
+                reason_counts[r] = reason_counts.get(r, 0) + 1
+            continue
+        kept.append(item)
+
+    summary = [
+        f"{count} {reason}"
+        for reason, count in sorted(reason_counts.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+    return kept, removed, summary[:4]
+
+
 def score_and_finalize_evidence(
     candidates: list[dict[str, Any]],
     scanned: int,
     authors_checked: int = 0,
+    spam_removed: int = 0,
+    spam_reasons: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], Telemetry, SourceBreakdown]:
     """Stage 2 finalization: compute Authenticity Score, balance sources, deduplicate & assign [S#]."""
     now_utc = time.time()
@@ -813,6 +906,8 @@ def score_and_finalize_evidence(
         dropped=max(0, scanned - verified),
         verified=verified,
         authors_checked=authors_checked,
+        spam_removed=spam_removed,
+        spam_reasons=list(spam_reasons or []),
     )
 
     breakdown_counts = {
@@ -839,8 +934,8 @@ _GENERIC_STORE_REVIEW_RE = re.compile(
     re.IGNORECASE,
 )
 
-_MAX_PAGE_REVIEWS = 3
-_MAX_COUNTERPART_REVIEWS = 3
+_MAX_PAGE_REVIEWS = 4
+_MAX_COUNTERPART_REVIEWS = 6
 _MAX_STORE_REVIEW_CHARS = 240
 
 

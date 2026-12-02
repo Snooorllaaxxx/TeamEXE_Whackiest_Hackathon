@@ -20,6 +20,7 @@ try:
         synthesize_audit,
     )
     from backend.filter import (
+        apply_metadata_spam_filter,
         evaluate_seller_safety,
         prefilter_community_evidence,
         score_and_finalize_evidence,
@@ -50,6 +51,7 @@ except ImportError:
         synthesize_audit,
     )
     from filter import (
+        apply_metadata_spam_filter,
         evaluate_seller_safety,
         prefilter_community_evidence,
         score_and_finalize_evidence,
@@ -91,7 +93,7 @@ app.add_middleware(
 _CACHE_FILE = Path(__file__).resolve().parent / ".audit_cache.json"
 _CACHE_TTL_SECONDS = 86400.0
 _CACHE_MAX_ENTRIES = 100
-_CACHE_VERSION = "v6"
+_CACHE_VERSION = "v7"
 
 _AMAZON_ASIN_RE = re.compile(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})", re.IGNORECASE)
 _FLIPKART_ITM_RE = re.compile(r"/p/(itm[a-z0-9]+)", re.IGNORECASE)
@@ -274,19 +276,26 @@ async def audit_product(req: AuditRequest) -> AuditResponse:
         if updates:
             effective_req = effective_req.model_copy(update=updates)
 
-    # Step 2: Two-stage authenticity funnel (surface filter -> Reddit author check -> trust score)
+    # Step 2: Three-stage authenticity & spam funnel:
+    #   (a) surface relevance & spam prefilter -> (b) Arctic Shift/Reddit author check
+    #   -> (c) metadata spam filter (age, karma, posts, burst, upvotes, replies) -> (d) trust score
     prefiltered_candidates, scanned_count = prefilter_community_evidence(
         raw_evidence,
         core_tokens=core_tokens,
         variant_tokens=variant_tokens,
     )
     enriched_candidates, authors_checked = await enrich_reddit_authors(
-        prefiltered_candidates, max_authors=8
+        prefiltered_candidates, max_authors=10
+    )
+    surface_filtered, spam_removed, spam_reasons = apply_metadata_spam_filter(
+        enriched_candidates
     )
     clean_evidence, telemetry, source_breakdown = score_and_finalize_evidence(
-        enriched_candidates,
+        surface_filtered,
         scanned=scanned_count,
         authors_checked=authors_checked,
+        spam_removed=spam_removed,
+        spam_reasons=spam_reasons,
     )
 
     # Step 3: Rank on-page + cross-store buyer reviews with sequential [S#] IDs

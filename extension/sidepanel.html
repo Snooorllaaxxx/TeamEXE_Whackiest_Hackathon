@@ -164,23 +164,26 @@
         </button>
       </nav>
 
-      <!-- Tab 1: Overview (Pros, Cons, Verified Cross-Store Star Ratings, Seller Reliability) -->
+      <!-- Tab 1: Overview (Users Appreciate, Users Complain, Cross-Store Ratings & Reviews, Seller) -->
       <section id="tab-panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-overview">
         <div class="card">
-          <h3 class="section-label section-pros">✓ Main Features Appreciated</h3>
+          <h3 class="section-label section-pros">✓ Users Appreciate:</h3>
+          <p id="appreciate-summary-text" class="section-summary hidden"></p>
           <div id="pros-list" class="point-list"></div>
         </div>
 
         <div class="card">
-          <h3 class="section-label section-cons">✕ Main Complaints Highlighted</h3>
+          <h3 class="section-label section-cons">✕ Users Complain:</h3>
+          <p id="complaint-summary-text" class="section-summary hidden"></p>
           <div id="cons-list" class="point-list"></div>
         </div>
 
         <div id="store-ratings-card" class="card">
           <div class="section-head-row">
-            <h3 class="section-label section-stars">★ Ratings Across Online Sellers</h3>
+            <h3 class="section-label section-stars">★ Other Retailers &amp; Reviews</h3>
             <span id="stores-verified-badge" class="pill pill-neutral">0 rated</span>
           </div>
+          <p id="store-review-summary" class="section-summary hidden"></p>
           <p id="price-verdict-text" class="meta-caption"></p>
           <div id="store-comparisons-list" class="stack-list"></div>
         </div>
@@ -245,6 +248,7 @@
             </div>
           </div>
           <p id="source-breakdown-meta" class="meta-caption telemetry-caption"></p>
+          <p id="spam-filter-meta" class="meta-caption telemetry-caption spam-meta hidden"></p>
         </div>
 
         <div id="verified-sources-list" class="stack-list"></div>

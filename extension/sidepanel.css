@@ -1130,3 +1130,63 @@ body {
   background: var(--primary);
   color: #ffffff;
 }
+
+.section-summary {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  background: var(--surface-subtle);
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+
+.platform-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.platform-tag {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.platform-count {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--primary);
+  margin-left: 2px;
+}
+
+.store-snippet {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+}
+
+.alt-best-for {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--primary);
+}
+
+.alt-tradeoff {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--amber-ink);
+}
+
+.spam-meta {
+  color: var(--amber-ink);
+  font-weight: 600;
+}

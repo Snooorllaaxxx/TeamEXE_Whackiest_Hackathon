@@ -655,29 +655,36 @@ async def _arctic_get_json(
 
 async def _fetch_arctic_posts(
     client: httpx.AsyncClient,
-    title_query: str,
+    query: str,
     subreddit: str,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
-    """Query Arctic Shift /api/posts/search directly within a target subreddit."""
-    if not title_query.strip() or not subreddit.strip():
+    """Query Arctic Shift /api/posts/search within a subreddit (full-text query -> title fallback)."""
+    q = query.strip()
+    sub = subreddit.strip()
+    if not q or not sub:
         return []
-    payload = await _arctic_get_json(
-        client,
-        ARCTIC_SHIFT_POSTS_URL,
-        {
-            "subreddit": subreddit.strip(),
-            "title": title_query.strip(),
-            "after": "2023-01-01",
-            "limit": limit,
-            "sort": "desc",
-            "fields": POST_FIELDS,
-        },
-    )
-    if isinstance(payload, dict):
-        rows = payload.get("data", [])
-        return rows if isinstance(rows, list) else []
-    return payload if isinstance(payload, list) else []
+    for param_key in ("query", "title"):
+        payload = await _arctic_get_json(
+            client,
+            ARCTIC_SHIFT_POSTS_URL,
+            {
+                "subreddit": sub,
+                param_key: q,
+                "after": "2023-01-01",
+                "limit": limit,
+                "sort": "desc",
+                "fields": POST_FIELDS,
+            },
+        )
+        rows = (
+            payload.get("data", [])
+            if isinstance(payload, dict)
+            else (payload if isinstance(payload, list) else [])
+        )
+        if isinstance(rows, list) and rows:
+            return rows
+    return []
 
 
 async def _fetch_reddit_public_posts(
@@ -1033,10 +1040,17 @@ async def _fetch_reddit_source(
     broader_query = (
         " ".join(short_query.split()[:3]) if len(short_query.split()) >= 4 else short_query
     )
+    # Tight 2-3 token Brand + Model query maximizes Arctic Shift post & comment hits
+    if core_tokens and variant_tokens:
+        arctic_query = f"{core_tokens[0]} {variant_tokens[0]}"
+    else:
+        arctic_query = " ".join(short_query.split()[:2]) or short_query
     target_subs = _select_target_subreddits(clean_product, title, bullets, product_category)
     now_ts = time.time()
 
-    # Step 1: Discover Reddit posts across ALL 3 channels in parallel!
+    # Step 1: Discover Reddit posts & comments across Arctic Shift, Reddit JSON, and DDGS in parallel!
+    arctic_post_subs = target_subs[:4]
+    arctic_comment_subs = target_subs[:3]
     discovery_tasks: list[Any] = [
         _fetch_reddit_public_posts(client, short_query, limit=15),
         _ddgs_search_safe(
@@ -1050,10 +1064,14 @@ async def _fetch_reddit_source(
             backends=("yahoo", "duckduckgo"),
         ),
     ]
-    for sub in target_subs[:4]:
-        discovery_tasks.append(_fetch_arctic_posts(client, short_query, sub, limit=10))
+    for sub in arctic_post_subs:
+        discovery_tasks.append(_fetch_arctic_posts(client, arctic_query, sub, limit=10))
+    for sub in arctic_comment_subs:
+        discovery_tasks.append(_fetch_arctic_comments_by_subreddit(client, sub, arctic_query))
 
     discovery_results = await asyncio.gather(*discovery_tasks, return_exceptions=True)
+    arctic_post_start = 3
+    arctic_comment_start = arctic_post_start + len(arctic_post_subs)
 
     # Deduplicated discovered posts: post_id -> dict
     posts_by_id: dict[str, dict[str, Any]] = {}
@@ -1110,7 +1128,9 @@ async def _fetch_reddit_source(
             existing["selftext"] = re.sub(r"\s+", " ", selftext).strip()
 
     # Ingest Reddit public JSON + Arctic Shift native post objects
-    native_batches = [discovery_results[0]] + list(discovery_results[3:])
+    native_batches = [discovery_results[0]] + list(
+        discovery_results[arctic_post_start:arctic_comment_start]
+    )
     for batch in native_batches:
         if not isinstance(batch, list):
             continue
@@ -1204,6 +1224,11 @@ async def _fetch_reddit_source(
                     break
 
     unified_items: list[dict[str, Any]] = []
+
+    # Include direct Arctic Shift subreddit comment hits (captures reviews inside megathreads)
+    for batch in discovery_results[arctic_comment_start:]:
+        if isinstance(batch, list):
+            unified_items.extend(batch)
 
     # Step 2: Fetch comment trees (Arctic Shift t3_ + Reddit JSON fallback) in parallel
     if selected_posts:
@@ -1320,6 +1345,7 @@ async def _lookup_single_reddit_author(
         "author_karma": None,
         "author_post_count": None,
         "subreddit_diversity": None,
+        "posting_burst": False,
     }
 
     async with sem:
@@ -1404,6 +1430,14 @@ async def _lookup_single_reddit_author(
             meta["subreddit_diversity"] = len(subs)
             meta["author_checked"] = True
 
+            # Bot signal: a full page of recent comments crammed into a very short window
+            recent_ts = [
+                _safe_float(r.get("created_utc"), 0.0)
+                for r in recent_rows
+                if isinstance(r, dict) and _safe_float(r.get("created_utc"), 0.0) > 0
+            ]
+            if len(recent_ts) >= 15 and (max(recent_ts) - min(recent_ts)) < 3600.0:
+                meta["posting_burst"] = True
             if meta["author_karma"] is None:
                 meta["author_karma"] = sum(
                     max(0, _safe_int(r.get("score"), 0))
@@ -2371,9 +2405,47 @@ async def fetch_cross_store_bundle(
     async with httpx.AsyncClient(
         headers={"User-Agent": USER_AGENT}, timeout=REQUEST_TIMEOUT_SECONDS
     ) as client:
-        rows = await _ddgs_search_safe(
-            price_q, max_results=10, backends=("yahoo", "duckduckgo", "bing")
-        )
+        # Always look up the same product directly on Amazon + Flipkart (except the page we are on),
+        # in parallel with the generic multi-retailer price/rating query.
+        marketplace_hosts = [
+            h
+            for h in ("amazon.in", "flipkart.com")
+            if h in allowed_map
+            and not (norm_current and (norm_current == h or norm_current.endswith(f".{h}")))
+        ]
+        search_jobs: list[Any] = [
+            _ddgs_search_safe(price_q, max_results=10, backends=("yahoo", "duckduckgo", "bing"))
+        ]
+        for host in marketplace_hosts:
+            search_jobs.append(
+                _ddgs_search_safe(
+                    f"site:{host} {product}",
+                    max_results=6,
+                    backends=("duckduckgo", "bing", "yahoo"),
+                )
+            )
+            search_jobs.append(
+                _ddgs_search_safe(
+                    f"{product} {host.split('.')[0]} rating reviews",
+                    max_results=6,
+                    backends=("yahoo", "duckduckgo", "bing"),
+                )
+            )
+        search_batches = await asyncio.gather(*search_jobs, return_exceptions=True)
+        rows: list[dict[str, Any]] = []
+        seen_row_urls: set[str] = set()
+        for batch in search_batches:
+            if not isinstance(batch, list):
+                continue
+            for r in batch:
+                if not isinstance(r, dict):
+                    continue
+                u = str(r.get("href") or r.get("url") or "").strip()
+                if u and u in seen_row_urls:
+                    continue
+                seen_row_urls.add(u)
+                rows.append(r)
+
         matched_hosts = {_extract_host(str(r.get("href") or r.get("url") or "")) for r in rows}
         other_matched = sum(
             1

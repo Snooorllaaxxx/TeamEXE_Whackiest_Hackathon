@@ -597,7 +597,7 @@ def _resolve_citations(
                 platform=src.platform,
             )
         )
-        if len(citations) >= 3:
+        if len(citations) >= 4:
             break
 
     if not citations and registry and fallback_text:
@@ -630,23 +630,71 @@ def _resolve_citations(
     return valid_ids, citations, (citations[0].url if citations else "")
 
 
+_PLATFORM_DISPLAY = {
+    "reddit": "Reddit",
+    "quora": "Quora",
+    "forums": "Forums",
+    "hackernews": "Hacker News",
+    "stackexchange": "StackExchange",
+}
+
+
+def _origin_label(src: VerifiedSource) -> str:
+    """Short human label for where a source comes from (Reddit, Flipkart, On-page, ...)."""
+    if src.platform == "store":
+        community = (src.community or "Store").strip()
+        name = re.sub(r"\s*\((?:on-page|cross-store)\)\s*", "", community, flags=re.IGNORECASE).strip()
+        if "(on-page)" in community.lower():
+            return f"{name or 'Store'} (this page)"
+        return name or "Store"
+    return _PLATFORM_DISPLAY.get(src.platform, src.platform.title() or "Web")
+
+
+def _platform_labels(source_ids: list[str], registry: dict[str, VerifiedSource]) -> list[str]:
+    labels: list[str] = []
+    for sid in source_ids:
+        src = registry.get(sid)
+        if not src:
+            continue
+        label = _origin_label(src)
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def _format_source_line(src: VerifiedSource) -> str:
+    bits = [_origin_label(src), f"trust={src.authenticity_score}"]
+    if src.platform == "reddit" and src.community:
+        bits[0] = f"Reddit {src.community}"
+    if src.account_age_days is not None:
+        bits.append(f"acct={src.account_age_days}d")
+    if src.author_karma is not None:
+        bits.append(f"karma={src.author_karma}")
+    if src.upvotes:
+        bits.append(f"up={src.upvotes}")
+    if src.reply_agreement != "none":
+        bits.append(f"replies={src.reply_agreement}")
+    text = re.sub(r"\s+", " ", src.excerpt).strip()[:320]
+    return f"[{src.source_id}|{'|'.join(bits)}] {text}"
+
+
 def _format_verified_sources_for_prompt(sources: list[VerifiedSource]) -> str:
+    """Group evidence by origin so the LLM can weigh human discussions vs. shopper reviews."""
     if not sources:
         return "None."
-    lines: list[str] = []
-    for src in sources[:16]:
-        bits = [src.community or src.platform, f"t={src.authenticity_score}"]
-        if src.account_age_days is not None:
-            bits.append(f"acct={src.account_age_days}d")
-        if src.author_karma is not None:
-            bits.append(f"k={src.author_karma}")
-        if src.upvotes:
-            bits.append(f"up={src.upvotes}")
-        if src.reply_agreement != "none":
-            bits.append(f"rep={src.reply_agreement}")
-        text = re.sub(r"\s+", " ", src.excerpt).strip()[:320]
-        lines.append(f"[{src.source_id}|{'|'.join(bits)}] {text}")
-    return "\n".join(lines)
+    discussions = [s for s in sources if s.platform != "store"][:12]
+    store_reviews = [s for s in sources if s.platform == "store"][:10]
+
+    blocks: list[str] = []
+    blocks.append(
+        "A) HUMAN DISCUSSIONS (Reddit / Quora / review forums; spam-filtered by account age, karma, activity & interactions):\n"
+        + ("\n".join(_format_source_line(s) for s in discussions) if discussions else "None found.")
+    )
+    blocks.append(
+        "B) SHOPPER REVIEWS (this page + the same product on other retailers):\n"
+        + ("\n".join(_format_source_line(s) for s in store_reviews) if store_reviews else "None found.")
+    )
+    return "\n\n".join(blocks)
 
 
 def _build_store_comparisons(
@@ -772,9 +820,10 @@ def _build_audit_prompt(
 
     stores_lines = [
         f"- {o.store_name}: {o.price_display or '?'}, {o.rating or '?'}/5"
-        for o in (store_offers or [])[:4]
+        + (f" ({o.review_count:,} ratings)" if o.review_count else "")
+        for o in (store_offers or [])[:5]
     ]
-    stores_block = ("\nSTORES:\n" + "\n".join(stores_lines)) if stores_lines else ""
+    stores_block = ("\nSTORE RATINGS FOR THIS PRODUCT:\n" + "\n".join(stores_lines)) if stores_lines else ""
 
     hint_lines = [
         f"- {h['product_name']} (mentioned in {h.get('community', 'discussions')})"
@@ -792,26 +841,38 @@ def _build_audit_prompt(
 
     return (
         f"PRODUCT ({resolved_category}): {clean_title}\n"
-        f"Price: {price_str} | Rating: {rating_str}\n"
+        f"Price: {price_str} | Page rating: {rating_str}\n"
         f"Seller: {seller_safety.seller_name} (trust={seller_safety.trust_score}/100, risk={seller_safety.risk_level})\n"
-        f"WEBSITE CLAIMS:\n{bullets_block}{specs_block}{desc_block}{stores_block}{hints_block}\n"
-        f"VERIFIED SOURCES ({len(sources)} verified of {telemetry.scanned} scanned):\n"
+        f"WEBSITE CLAIMS:\n{bullets_block}{specs_block}{desc_block}{stores_block}{hints_block}\n\n"
+        f"EVIDENCE ({len(sources)} kept of {telemetry.scanned} scanned; {telemetry.spam_removed} removed as spam/bot-like):\n"
         f"{_format_verified_sources_for_prompt(sources)}\n\n"
         "Return ONLY valid JSON (no markdown fences):\n"
         '{"verdict":"BUY|CAUTION|SKIP","truth_score":0-100,"verdict_headline":"<=10 words",'
-        '"live_briefing":"2 crisp spoken sentences (<=210 chars)","claims_summary":"<=14 words",'
-        '"pros":[{"title":"2-4 word Title Case feature name","detail":"<=18 words","source_ids":["S1"]}],'
-        '"cons":[{"title":"2-4 word Title Case issue name","detail":"<=18 words","severity":"high|medium|low","source_ids":["S2"]}],'
+        '"live_briefing":"2 crisp spoken sentences (<=210 chars)","claims_summary":"<=18 words",'
+        '"appreciate_summary":"1 sentence starting \'Users appreciate\' (<=28 words)",'
+        '"complaint_summary":"1 sentence starting \'Users complain\' (<=28 words)",'
+        '"store_review_summary":"1-2 sentences comparing what buyers say on Amazon vs Flipkart vs this page (<=40 words); empty string if no store reviews",'
+        '"users_appreciate":[{"title":"2-4 word Title Case feature name","detail":"<=18 words","source_ids":["S1","S9"]}],'
+        '"users_complain":[{"title":"2-4 word Title Case issue name","detail":"<=18 words","severity":"high|medium|low","source_ids":["S2","S10"]}],'
         '"claim_markers":[{"exact_page_text":"VERBATIM from WEBSITE CLAIMS","status":"false|caveated|verified","reality_note":"<=18 words","source_ids":["S3"]}],'
-        '"alternatives":[{"product_name":"Real Brand + Model","why_community_prefers_it":"<=18 words","reliability_note":"<=14 words durability/reliability advantage","reliability_score":0-100,"price_tier":"Cheaper|Similar|Higher","source_ids":["S4"]}],'
+        '"alternatives":[{"product_name":"Real Brand + Model","why_community_prefers_it":"<=18 words","best_for":"<=8 words, e.g. \'Better low-light camera\'","tradeoff":"<=12 words, what you give up vs the audited product","reliability_note":"<=14 words","reliability_score":0-100,"price_tier":"Cheaper|Similar|Higher","source_ids":["S4"]}],'
         '"flagged_sources":{"S#":"ONLY include if a source looks promotional, bot-like, or disputed (<=12 words)"}}\n\n'
-        f"RULES:\n"
+        "RULES:\n"
         f"1) Category focus: {profile['focus']}. {profile['forbid']}\n"
-        "2) Feature Titles: Every pro/con `title` MUST be a clear, accurate 2-4 word Title Case aspect/feature noun phrase describing the exact product context (e.g., 'Active Noise Cancellation', '100W Fast Charging', 'Hinge Cracking Risk', 'Low-Light Camera Blur'). NEVER use sentence fragments, first-person words ('I bought...'), or generic labels ('Good Product').\n"
-        "3) Citations: Cite ONLY real [S#] IDs from VERIFIED SOURCES (prioritize Reddit, Quora, and forum sources when relevant; never invent IDs or URLs).\n"
-        "4) Coverage: Provide 3-4 pros, 3-4 cons, and 3-5 claim_markers with VERBATIM `exact_page_text` from WEBSITE CLAIMS.\n"
-        "5) Similar Products (REQUIRED): ALWAYS return 3 real Brand + Model alternatives in the exact same category & price bracket (NEVER return an empty list and NEVER suggest the audited product itself). Prioritize models named in VERIFIED SOURCES or COMMUNITY-MENTIONED COMPETITORS (with their [S#] IDs), and fill up to 3 total with well-known reliable same-category competitors using \"source_ids\":[].\n"
-        "6) Leave flagged_sources as {} if all sources look genuinely human."
+        "2) Use ALL evidence groups: A) human discussions (Reddit/Quora/forums) AND B) shopper reviews (this page + other retailers). "
+        "Give A slightly more weight (higher trust, filtered for bots) but never ignore B.\n"
+        "3) users_complain: list the MAIN recurring complaints, ordered by how many DISTINCT sources raise them (most-mentioned first). "
+        "For every point cite ALL supporting source_ids across different platforms (up to 4), so e.g. a Reddit thread AND a Flipkart review appear together when both mention it. "
+        "Only include a complaint if it is actually stated in the evidence.\n"
+        "4) users_appreciate: same rules, for what buyers genuinely praise.\n"
+        "5) Feature Titles: every title MUST be an accurate 2-4 word Title Case aspect noun phrase for this exact product (e.g. 'Active Noise Cancellation', '100W Fast Charging', 'Hinge Cracking Risk'). "
+        "NEVER use sentence fragments, first-person words, or generic labels like 'Good Product'.\n"
+        "6) claim_markers: compare WEBSITE CLAIMS against what owners report; 3-5 markers with VERBATIM exact_page_text; mark 'false' only when evidence contradicts the claim.\n"
+        "7) Counts: 3-4 users_appreciate, 3-4 users_complain.\n"
+        "8) Similar Products (REQUIRED): ALWAYS return 3 real Brand + Model alternatives in the same category & price bracket "
+        "(never empty, never the audited product). Prefer models named in the evidence or COMMUNITY-MENTIONED COMPETITORS (cite their [S#]); "
+        "fill remaining slots with well-known reliable competitors using \"source_ids\":[]. Each must have a distinct best_for and an honest tradeoff.\n"
+        "9) Cite ONLY real [S#] IDs from EVIDENCE; never invent IDs, URLs or quotes. Leave flagged_sources as {} if everything looks human."
     )
 
 
@@ -884,6 +945,8 @@ def _filter_and_resolve_alternatives(
             continue
         name = re.sub(r"\s+", " ", str(item.get("product_name") or "").strip())
         reason = re.sub(r"\s+", " ", str(item.get("why_community_prefers_it") or "").strip())
+        best_for = re.sub(r"\s+", " ", str(item.get("best_for") or "").strip())
+        tradeoff = re.sub(r"\s+", " ", str(item.get("tradeoff") or "").strip())
         rel_note = re.sub(r"\s+", " ", str(item.get("reliability_note") or "").strip())
         raw_rel_score = item.get("reliability_score")
         rel_score: int | None = None
@@ -920,6 +983,8 @@ def _filter_and_resolve_alternatives(
                 product_name=name[:80],
                 why_community_prefers_it=reason[:200]
                 or "Frequently compared as a dependable alternative in this category.",
+                best_for=best_for[:80],
+                tradeoff=tradeoff[:120],
                 reliability_note=rel_note[:160]
                 or "Consistent long-term owner feedback and solid build quality.",
                 reliability_score=rel_score,
@@ -964,6 +1029,8 @@ def _filter_and_resolve_alternatives(
             AlternativeRecommendation(
                 product_name=h_name[:80],
                 why_community_prefers_it=f"Directly compared against this product by owners in {hint.get('community') or 'community discussions'}.",
+                best_for="Cross-shopped in same segment",
+                tradeoff="Check price and warranty before switching",
                 reliability_note="Actively cross-shopped by real buyers in the same segment.",
                 reliability_score=78,
                 price_tier="Similar",
@@ -998,6 +1065,7 @@ async def _rescue_similar_products(
         "Return ONLY valid JSON with 3 real, well-known Brand + Model competing alternatives "
         "in the exact same product category and price range (never include the product itself):\n"
         '{"alternatives":[{"product_name":"Brand Model","why_community_prefers_it":"<=16 words",'
+        '"best_for":"<=8 words","tradeoff":"<=12 words vs the audited product",'
         '"reliability_note":"<=12 words","reliability_score":75,"price_tier":"Cheaper|Similar|Higher"}]}'
     )
     try:
@@ -1081,6 +1149,8 @@ def _synthesize_fallback_pros_cons(
                         severity="medium",
                         source_ids=[src.source_id],
                         citations=[cit],
+                        platforms=[_origin_label(src)],
+                        mention_count=1,
                     )
                 )
 
@@ -1104,6 +1174,8 @@ def _synthesize_fallback_pros_cons(
                         severity="low",
                         source_ids=[src.source_id],
                         citations=[cit],
+                        platforms=[_origin_label(src)],
+                        mention_count=1,
                     )
                 )
 
@@ -1205,9 +1277,33 @@ def _parse_cited_points(
                 severity=sev,  # type: ignore[arg-type]
                 source_ids=sids,
                 citations=citations,
+                platforms=_platform_labels(sids, registry),
+                mention_count=len(sids),
             )
         )
     return out
+
+
+def _rank_points(points: list[CitedPoint], *, by_severity: bool) -> list[CitedPoint]:
+    """Most-corroborated points first (distinct sources, then distinct platforms)."""
+    sev_rank = {"high": 0, "medium": 1, "low": 2}
+    return sorted(
+        points,
+        key=lambda p: (
+            -len(p.platforms),
+            -p.mention_count,
+            sev_rank.get(p.severity, 1) if by_severity else 0,
+        ),
+    )
+
+
+def _titles_phrase(points: list[CitedPoint], limit: int = 3) -> str:
+    titles = [p.title for p in points[:limit] if p.title]
+    if not titles:
+        return ""
+    if len(titles) == 1:
+        return titles[0].lower()
+    return ", ".join(t.lower() for t in titles[:-1]) + f" and {titles[-1].lower()}"
 
 
 def _normalize_audit_dict(
@@ -1233,14 +1329,14 @@ def _normalize_audit_dict(
         verdict = raw_verdict
 
     pros = _parse_cited_points(
-        raw.get("pros") or raw.get("main_features_appreciated"),
+        raw.get("users_appreciate") or raw.get("pros") or raw.get("main_features_appreciated"),
         registry,
         category=category,
         kind="pro",
         default_sev="low",
     )
     cons = _parse_cited_points(
-        raw.get("cons") or raw.get("main_complaints"),
+        raw.get("users_complain") or raw.get("cons") or raw.get("main_complaints"),
         registry,
         category=category,
         kind="con",
@@ -1254,6 +1350,16 @@ def _normalize_audit_dict(
             pros = fb_pros
         if not cons:
             cons = fb_cons
+    pros = _rank_points(pros, by_severity=False)[:4]
+    cons = _rank_points(cons, by_severity=True)[:4]
+
+    appreciate_summary = re.sub(r"\s+", " ", str(raw.get("appreciate_summary") or "").strip())
+    if not appreciate_summary and pros:
+        appreciate_summary = f"Users appreciate the {_titles_phrase(pros)}."
+    complaint_summary = re.sub(r"\s+", " ", str(raw.get("complaint_summary") or "").strip())
+    if not complaint_summary and cons:
+        complaint_summary = f"Users complain about {_titles_phrase(cons)}."
+    store_review_summary = re.sub(r"\s+", " ", str(raw.get("store_review_summary") or "").strip())
 
     markers: list[ClaimMarker] = []
     for m in (raw.get("claim_markers") or [])[:5]:
@@ -1317,6 +1423,9 @@ def _normalize_audit_dict(
             "verdict": verdict,
             "verdict_headline": headline,
             "claims_summary": claims_summary,
+            "appreciate_summary": _clamp_words(appreciate_summary, 34),
+            "complaint_summary": _clamp_words(complaint_summary, 34),
+            "store_review_summary": _clamp_words(store_review_summary, 50),
             "live_briefing": briefing,
             "truth_score": score,
             "pros": pros,
@@ -1382,12 +1491,22 @@ def _build_fallback_audit(
         [], registry, current_title=req.title, alternative_hints=alternative_hints
     )
 
+    fb_appreciate_summary = (
+        f"Users appreciate the {_titles_phrase(fb_pros)}." if fb_pros else ""
+    )
+    fb_complaint_summary = (
+        f"Users complain about {_titles_phrase(fb_cons)}." if fb_cons else ""
+    )
+
     fallback = AuditResponse(
         verdict="CAUTION",
         verdict_headline=_clamp_words(
             f"Caution on {short_title}: live AI synthesis temporarily unavailable", 12
         ),
         claims_summary="Live AI synthesis was unavailable; showing deterministic highlights from verified reviews.",
+        appreciate_summary=fb_appreciate_summary,
+        complaint_summary=fb_complaint_summary,
+        store_review_summary=price_verdict,
         live_briefing=live_briefing,
         truth_score=60,
         telemetry=telemetry,

@@ -37,6 +37,8 @@ class Telemetry(BaseModel):
     dropped: int = 0
     verified: int = 0
     authors_checked: int = 0
+    spam_removed: int = 0
+    spam_reasons: list[str] = Field(default_factory=list)
 
 
 class SourceCitation(BaseModel):
@@ -52,6 +54,9 @@ class CitedPoint(BaseModel):
     severity: Literal["high", "medium", "low"] = "medium"
     source_ids: list[str] = Field(default_factory=list)
     citations: list[SourceCitation] = Field(default_factory=list)
+    # Human-readable origins backing this point, e.g. ["Reddit", "Flipkart", "On-page"]
+    platforms: list[str] = Field(default_factory=list)
+    mention_count: int = 0
 
 
 class ClaimMarker(BaseModel):
@@ -78,6 +83,8 @@ class SellerSafety(BaseModel):
 class AlternativeRecommendation(BaseModel):
     product_name: str
     why_community_prefers_it: str = ""
+    best_for: str = ""
+    tradeoff: str = ""
     reliability_note: str = ""
     reliability_score: int | None = Field(default=None, ge=0, le=100)
     price_tier: Literal["Cheaper", "Similar", "Higher"] = "Similar"
@@ -137,6 +144,9 @@ class AuditResponse(BaseModel):
     verdict: Literal["BUY", "CAUTION", "SKIP"] = "CAUTION"
     verdict_headline: str = ""
     claims_summary: str = ""
+    appreciate_summary: str = ""
+    complaint_summary: str = ""
+    store_review_summary: str = ""
     live_briefing: str = ""
     truth_score: int = Field(default=65, ge=0, le=100)
     telemetry: Telemetry = Field(default_factory=Telemetry)
