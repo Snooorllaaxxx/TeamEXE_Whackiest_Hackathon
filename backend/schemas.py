@@ -90,9 +90,10 @@ class AlternativeRecommendation(BaseModel):
 
 class SourceBreakdown(BaseModel):
     reddit: int = 0
+    quora: int = 0
+    forums: int = 0
     hackernews: int = 0
     stackexchange: int = 0
-    exa: int = 0
     stores: int = 0
 
 
@@ -149,8 +150,6 @@ class AuditResponse(BaseModel):
     price_safety_verdict: str = ""
     verified_sources: list[VerifiedSource] = Field(default_factory=list)
     source_breakdown: SourceBreakdown = Field(default_factory=SourceBreakdown)
-    failure_radar: list[str] = Field(default_factory=list)
-    unboxing_checklist: list[str] = Field(default_factory=list)
     audio_summary: str = ""
     cached: bool = False
     _is_fallback: bool = PrivateAttr(default=False)

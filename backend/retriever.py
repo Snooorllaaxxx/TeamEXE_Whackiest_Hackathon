@@ -2,22 +2,14 @@ import asyncio
 import html
 import json
 import logging
-import math
-import os
 import re
 import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 from dotenv import load_dotenv
-
-try:
-    from exa_py import AsyncExa
-except ImportError:
-    AsyncExa = None  # type: ignore[assignment]
 
 try:
     from backend.filter import compute_product_match
@@ -33,13 +25,11 @@ load_dotenv()
 ARCTIC_SHIFT_POSTS_URL = "https://arctic-shift.photon-reddit.com/api/posts/search"
 ARCTIC_SHIFT_TREE_URL = "https://arctic-shift.photon-reddit.com/api/comments/tree"
 ARCTIC_SHIFT_COMMENTS_URL = "https://arctic-shift.photon-reddit.com/api/comments/search"
-ARCTIC_SHIFT_USERS_URL = "https://arctic-shift.photon-reddit.com/api/users/search"
 REDDIT_SEARCH_URL = "https://www.reddit.com/search.json"
+REDDIT_COMMENTS_URL = "https://www.reddit.com/comments/{post_id}.json"
 REDDIT_USER_ABOUT_URL = "https://www.reddit.com/user/{author}/about.json"
 HN_ALGOLIA_URL = "https://hn.algolia.com/api/v1/search"
 STACKEXCHANGE_SEARCH_URL = "https://api.stackexchange.com/2.3/search/advanced"
-EXA_SEARCH_URL = "https://api.exa.ai/search"
-SERPER_SEARCH_URL = "https://google.serper.dev/search"
 
 COMMENT_FIELDS = (
     "id,body,score,created_utc,permalink,subreddit,author,link_id,parent_id,controversiality"
@@ -47,12 +37,12 @@ COMMENT_FIELDS = (
 POST_FIELDS = (
     "id,title,selftext,score,num_comments,created_utc,permalink,subreddit,author"
 )
-USER_AGENT = "GroundTruth-ConsumerAudit/2.0 (by /u/groundtruth_audit)"
-REQUEST_TIMEOUT_SECONDS = 5.5
+USER_AGENT = "GroundTruth-ConsumerAudit/2.1 (by /u/groundtruth_audit)"
+REQUEST_TIMEOUT_SECONDS = 6.0
 DDGS_TIMEOUT_SECONDS = 7.5
-AUTHOR_TIMEOUT_SECONDS = 2.5
+AUTHOR_TIMEOUT_SECONDS = 2.8
 
-# Strict Reddit URL validation: MUST contain /r/{sub}/comments/{post_id}/...
+# Strict Reddit discussion URL validation: MUST contain /r/{sub}/comments/{post_id}/...
 _VALID_REDDIT_URL_RE = re.compile(
     r"^https://www\.reddit\.com/r/[A-Za-z0-9_]+/comments/[a-z0-9]{4,12}(?:/.*)?$",
     re.IGNORECASE,
@@ -76,6 +66,16 @@ _PROMO_TAIL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MID_MARKETING_CUT_RE = re.compile(
+    r"\b(?:designed\s+by|powered\s+by|engineered\s+by|from\s+the\s+house\s+of|made\s+with|"
+    r"wireless\s+industry|industry[- ]leading|active\s+noise\s+cancell\w*|"
+    r"noise\s+cancell\w*|true\s+wireless|bluetooth\s+(?:over|in|on|head|ear|speaker)|"
+    r"over[- ]ear|in[- ]ear|on[- ]ear|with\s+\d+\s*mics?|with\s+mic|hd\s+sound|"
+    r"fast\s+charging|flagship|all[- ]new|ultra[- ]lightweight|for\s+men|for\s+women|"
+    r"single\s+seater|two\s+seater|three\s+seater|durable\s+spring)\b.*$",
+    re.IGNORECASE,
+)
+
 _TRAILING_FILLER_RE = re.compile(
     r"(?:\b(?:5g|4g|lte|ai|volte|dual\s+sim|unlocked|smartphone|mobile\s+phone|mobile|"
     r"wireless|bluetooth|true\s+wireless|tws|active\s+noise\s+cancelling|anc|"
@@ -83,33 +83,21 @@ _TRAILING_FILLER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TRAILING_DANGLING_WORDS = {
+    "by", "with", "for", "of", "in", "on", "to", "from", "the", "and", "or", "at", "a", "an",
+    "designed", "powered", "engineered", "durable", "premium", "original", "latest",
+}
+
 _VARIANT_TIER_WORDS = {
-    "pro",
-    "plus",
-    "ultra",
-    "max",
-    "mini",
-    "lite",
-    "air",
-    "fe",
-    "se",
-    "neo",
-    "ce",
-    "gt",
-    "xl",
-    "fold",
-    "flip",
-    "ti",
-    "super",
-    "studio",
-    "extreme",
-    "edge",
+    "pro", "plus", "ultra", "max", "mini", "lite", "air", "fe", "se", "neo",
+    "ce", "gt", "xl", "fold", "flip", "ti", "super", "studio", "extreme", "edge",
 }
 
 _STOPWORDS = {"with", "for", "the", "and", "from", "new", "by", "of", "in", "on"}
 
 _ALT_INTENT_RE = re.compile(
-    r"\b(?:alternative|alternatives|instead\s+of|better\s+than|worth\s+it\s+or|versus|\bvs\.?\b)\b",
+    r"\b(?:alternative|alternatives|instead\s+of|better\s+than|worth\s+it\s+or|"
+    r"versus|\bvs\.?\b|switched\s+to|compare|comparison)\b",
     re.IGNORECASE,
 )
 
@@ -130,213 +118,87 @@ _DISAGREE_REPLY_RE = re.compile(
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
+_BRAND_SUBREDDIT_MAP: tuple[tuple[str, list[str]], ...] = (
+    ("oneplus", ["oneplus", "GadgetsIndia", "IndiaTech"]),
+    ("iphone", ["iphone", "apple", "GadgetsIndia"]),
+    ("airpods", ["airpods", "headphones", "apple"]),
+    ("macbook", ["macbook", "macbookpro", "laptops"]),
+    ("ipad", ["ipad", "apple"]),
+    ("pixel", ["GooglePixel", "Smartphones"]),
+    ("samsung", ["samsung", "Smartphones", "GadgetsIndia"]),
+    ("galaxy", ["samsung", "Smartphones", "GadgetsIndia"]),
+    ("sony", ["sonyheadphones", "headphones", "audio"]),
+    ("bose", ["bose", "headphones"]),
+    ("sennheiser", ["sennheiser", "headphones"]),
+    ("jbl", ["JBL", "headphones", "Bluetooth_Speakers"]),
+    ("nothing", ["NothingTech", "GadgetsIndia", "Smartphones"]),
+    ("xiaomi", ["Xiaomi", "GadgetsIndia", "Smartphones"]),
+    ("redmi", ["Xiaomi", "GadgetsIndia", "Smartphones"]),
+    ("poco", ["PocoPhones", "GadgetsIndia", "Smartphones"]),
+    ("motorola", ["motorola", "Smartphones", "GadgetsIndia"]),
+    ("moto ", ["motorola", "Smartphones", "GadgetsIndia"]),
+    ("realme", ["Realme", "GadgetsIndia", "IndiaTech"]),
+    ("iqoo", ["GadgetsIndia", "IndiaTech", "Smartphones"]),
+    ("vivo", ["GadgetsIndia", "IndiaTech", "Smartphones"]),
+    ("oppo", ["GadgetsIndia", "IndiaTech", "Smartphones"]),
+    ("thinkpad", ["thinkpad", "laptops"]),
+    ("legion", ["LenovoLegion", "GamingLaptops", "LaptopDealsIndia"]),
+    ("lenovo", ["Lenovo", "laptops", "LaptopDealsIndia"]),
+    ("asus", ["ASUS", "GamingLaptops", "LaptopDealsIndia"]),
+    ("acer", ["Acer", "GamingLaptops", "LaptopDealsIndia"]),
+    ("hp ", ["Hewlett_Packard", "laptops", "LaptopDealsIndia"]),
+    ("dell", ["Dell", "laptops", "LaptopDealsIndia"]),
+    ("msi", ["MSILaptops", "GamingLaptops"]),
+    ("garmin", ["Garmin", "smartwatch"]),
+    ("dyson", ["dyson", "VacuumCleaners"]),
+    ("nike", ["Sneakers", "RunningShoeGeeks"]),
+    ("adidas", ["Sneakers", "RunningShoeGeeks"]),
+    ("asics", ["RunningShoeGeeks", "Sneakers"]),
+    ("new balance", ["NewBalance", "RunningShoeGeeks", "Sneakers"]),
+    ("minimalist", ["IndianSkincareAddicts", "SkincareAddiction"]),
+    ("cerave", ["SkincareAddiction", "IndianSkincareAddicts"]),
+    ("ordinary", ["SkincareAddiction", "IndianSkincareAddicts"]),
+    ("boat", ["GadgetsIndia", "headphones", "Earbuds"]),
+)
+
 _SE_DOMAIN_MAP: list[tuple[tuple[str, ...], list[str]]] = [
     (
         (
-            "headphone",
-            "earbud",
-            "earphone",
-            "speaker",
-            "soundbar",
-            "microphone",
-            "mic",
-            "audio",
-            "dac",
-            "amplifier",
-            "iem",
-            "tws",
-            "anc",
-            "wh-1000",
-            "wf-1000",
+            "headphone", "earbud", "earphone", "speaker", "soundbar",
+            "microphone", "mic", "audio", "dac", "amplifier", "iem",
+            "tws", "anc", "wh-1000", "wf-1000",
         ),
         ["sound", "superuser"],
     ),
     (
-        (
-            "camera",
-            "lens",
-            "dslr",
-            "mirrorless",
-            "tripod",
-            "canon",
-            "nikon",
-            "fujifilm",
-            "gopro",
-            "photography",
-        ),
+        ("camera", "lens", "dslr", "mirrorless", "tripod", "canon", "nikon", "fujifilm", "gopro"),
         ["photo"],
     ),
     (
-        (
-            "espresso",
-            "coffee",
-            "air fryer",
-            "blender",
-            "cookware",
-            "skillet",
-            "knife",
-            "oven",
-            "microwave",
-            "kettle",
-            "toaster",
-            "kitchen",
-        ),
+        ("espresso", "coffee", "air fryer", "blender", "cookware", "skillet", "oven", "microwave", "kettle"),
         ["cooking"],
     ),
     (
-        (
-            "treadmill",
-            "dumbbell",
-            "barbell",
-            "fitness",
-            "garmin",
-            "running shoe",
-            "workout",
-            "gym",
-            "kettlebell",
-        ),
+        ("treadmill", "dumbbell", "barbell", "fitness", "garmin", "running shoe", "gym"),
         ["fitness"],
     ),
     (
-        (
-            "bicycle",
-            "bike",
-            "ebike",
-            "e-bike",
-            "cycling",
-            "shimano",
-            "derailleur",
-            "helmet",
-        ),
+        ("bicycle", "bike", "ebike", "e-bike", "cycling", "shimano", "helmet"),
         ["bicycles"],
     ),
     (
-        (
-            "drill",
-            "impact driver",
-            "saw",
-            "wrench",
-            "power tool",
-            "thermostat",
-            "plumbing",
-            "pressure washer",
-            "vacuum",
-            "inverter",
-            "air conditioner",
-        ),
+        ("drill", "power tool", "thermostat", "pressure washer", "vacuum", "inverter", "air conditioner"),
         ["diy"],
     ),
     (
         (
-            "laptop",
-            "macbook",
-            "thinkpad",
-            "monitor",
-            "router",
-            "keyboard",
-            "mouse",
-            "ssd",
-            "gpu",
-            "cpu",
-            "motherboard",
-            "phone",
-            "smartphone",
-            "iphone",
-            "android",
-            "oneplus",
-            "galaxy",
-            "pixel",
-            "charger",
-            "usb",
+            "laptop", "macbook", "thinkpad", "monitor", "router", "keyboard", "mouse",
+            "ssd", "gpu", "cpu", "motherboard", "phone", "smartphone", "iphone",
+            "android", "oneplus", "galaxy", "pixel", "charger", "usb",
         ),
         ["superuser", "electronics"],
     ),
 ]
-
-
-_MID_MARKETING_CUT_RE = re.compile(
-    r"\b(?:designed\s+by|powered\s+by|engineered\s+by|from\s+the\s+house\s+of|made\s+with|"
-    r"wireless\s+industry|industry[- ]leading|active\s+noise\s+cancell\w*|"
-    r"noise\s+cancell\w*|true\s+wireless|bluetooth\s+(?:over|in|on|head|ear|speaker)|"
-    r"over[- ]ear|in[- ]ear|on[- ]ear|with\s+\d+\s*mics?|with\s+mic|hd\s+sound|"
-    r"fast\s+charging|flagship|all[- ]new|ultra[- ]lightweight|for\s+men|for\s+women|"
-    r"single\s+seater|two\s+seater|three\s+seater|durable\s+spring)\b.*$",
-    re.IGNORECASE,
-)
-
-_TRAILING_DANGLING_WORDS = {
-    "by", "with", "for", "of", "in", "on", "to", "from", "the", "and", "or", "at", "a", "an",
-    "designed", "powered", "engineered", "durable", "premium", "original", "latest",
-}
-
-
-def extract_search_query(title: str) -> str:
-    """Extract a clean, concise product search phrase from a noisy listing title."""
-    raw = (title or "").strip()
-    if not raw:
-        return ""
-
-    text = raw.split("|", 1)[0].strip()
-    text = _PROMO_TAIL_RE.sub("", text).strip()
-
-    def _strip_paren(match: re.Match[str]) -> str:
-        inner = match.group(1).strip()
-        if not inner:
-            return " "
-        if "," in inner or len(inner) > 6 or _SPEC_PAREN_RE.search(inner):
-            return " "
-        return f" {inner} "
-
-    text = re.sub(r"\(([^)]*)\)", _strip_paren, text)
-    text = re.sub(r"\[([^\]]*)\]", _strip_paren, text)
-
-    for sep in (" - ", " – ", " — ", ",", ";"):
-        if sep in text:
-            head = text.split(sep, 1)[0].strip()
-            if len(head.split()) >= 2:
-                text = head
-
-    cut_marketing = _MID_MARKETING_CUT_RE.sub("", text).strip(" -–—,;/")
-    if len(cut_marketing.split()) >= 2:
-        text = cut_marketing
-
-    stripped = _TRAILING_FILLER_RE.sub("", text).strip(" -–—,;/")
-    if len(stripped.split()) >= 2:
-        text = stripped
-
-    tokens = re.sub(r"\s+", " ", text).strip(" -–—,;/").split()
-    while len(tokens) > 2 and tokens[-1].lower().strip("-.,") in _TRAILING_DANGLING_WORDS:
-        tokens.pop()
-    if not tokens:
-        tokens = re.sub(r"\s+", " ", raw).split()
-
-    return " ".join(tokens[:4])
-
-
-def extract_product_tokens(title: str) -> tuple[str, list[str], list[str]]:
-    """Return (clean_product, core_tokens, variant_tokens) from a product title."""
-    clean_product = extract_search_query(title)
-    if not clean_product:
-        return "", [], []
-
-    raw_tokens = re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)?", clean_product)
-    core_tokens: list[str] = []
-    variant_tokens: list[str] = []
-
-    for tok in raw_tokens:
-        low = tok.lower()
-        if low in _STOPWORDS:
-            continue
-        has_digit = any(ch.isdigit() for ch in low)
-        if has_digit or low in _VARIANT_TIER_WORDS:
-            if low not in variant_tokens:
-                variant_tokens.append(low)
-        elif len(low) >= 2:
-            if low not in core_tokens:
-                core_tokens.append(low)
-
-    return clean_product, core_tokens, variant_tokens
-
 
 _COOLING_APPLIANCE_RE = re.compile(
     r"\b(?:air\s*cooler|desert\s*cooler|tower\s*cooler|personal\s*cooler|room\s*cooler|"
@@ -409,6 +271,111 @@ _CAMERA_TV_RE = re.compile(
     re.IGNORECASE,
 )
 
+_STORE_SKIP_HOSTS = {
+    "amazon.in", "amazon.com", "flipkart.com", "croma.com", "myntra.com",
+    "nykaa.com", "reliancedigital.in", "tatacliq.com", "vijaysales.com",
+    "bestbuy.com", "walmart.com", "target.com", "youtube.com", "youtu.be",
+    "instagram.com", "facebook.com", "pinterest.com", "tiktok.com",
+}
+
+_REPUTED_FORUM_LABELS: dict[str, str] = {
+    "quora.com": "Quora",
+    "head-fi.org": "Head-Fi",
+    "rtings.com": "RTINGS",
+    "gsmarena.com": "GSMArena",
+    "notebookcheck.net": "Notebookcheck",
+    "xdaforums.com": "XDA Forums",
+    "xda-developers.com": "XDA",
+    "techenclave.com": "TechEnclave",
+    "team-bhp.com": "Team-BHP",
+    "soundguys.com": "SoundGuys",
+    "whathifi.com": "What Hi-Fi",
+    "techradar.com": "TechRadar",
+    "tomshardware.com": "Tom's Hardware",
+    "tomsguide.com": "Tom's Guide",
+    "theverge.com": "The Verge",
+    "wirecutter.com": "Wirecutter",
+    "nytimes.com": "Wirecutter",
+    "91mobiles.com": "91mobiles",
+    "smartprix.com": "Smartprix",
+    "mouthshut.com": "MouthShut",
+    "trustpilot.com": "Trustpilot",
+    "fragrantica.com": "Fragrantica",
+    "makeupalley.com": "MakeupAlley",
+    "runrepeat.com": "RunRepeat",
+}
+
+
+# =========================================================================
+# Product Query, Tokens & Category Utilities
+# =========================================================================
+def extract_search_query(title: str) -> str:
+    """Extract a clean, concise Brand + Model phrase from a noisy e-commerce title."""
+    raw = (title or "").strip()
+    if not raw:
+        return ""
+
+    text = raw.split("|", 1)[0].strip()
+    text = _PROMO_TAIL_RE.sub("", text).strip()
+
+    def _strip_paren(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if not inner:
+            return " "
+        if "," in inner or len(inner) > 6 or _SPEC_PAREN_RE.search(inner):
+            return " "
+        return f" {inner} "
+
+    text = re.sub(r"\(([^)]*)\)", _strip_paren, text)
+    text = re.sub(r"\[([^\]]*)\]", _strip_paren, text)
+
+    for sep in (" - ", " – ", " — ", ",", ";"):
+        if sep in text:
+            head = text.split(sep, 1)[0].strip()
+            if len(head.split()) >= 2:
+                text = head
+
+    cut_marketing = _MID_MARKETING_CUT_RE.sub("", text).strip(" -–—,;/")
+    if len(cut_marketing.split()) >= 2:
+        text = cut_marketing
+
+    stripped = _TRAILING_FILLER_RE.sub("", text).strip(" -–—,;/")
+    if len(stripped.split()) >= 2:
+        text = stripped
+
+    tokens = re.sub(r"\s+", " ", text).strip(" -–—,;/").split()
+    while len(tokens) > 2 and tokens[-1].lower().strip("-.,") in _TRAILING_DANGLING_WORDS:
+        tokens.pop()
+    if not tokens:
+        tokens = re.sub(r"\s+", " ", raw).split()
+
+    return " ".join(tokens[:4])
+
+
+def extract_product_tokens(title: str) -> tuple[str, list[str], list[str]]:
+    """Return (clean_product, core_tokens, variant_tokens) from a product title."""
+    clean_product = extract_search_query(title)
+    if not clean_product:
+        return "", [], []
+
+    raw_tokens = re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)?", clean_product)
+    core_tokens: list[str] = []
+    variant_tokens: list[str] = []
+
+    for tok in raw_tokens:
+        low = tok.lower()
+        if low in _STOPWORDS:
+            continue
+        has_digit = any(ch.isdigit() for ch in low)
+        if has_digit or low in _VARIANT_TIER_WORDS:
+            if low not in variant_tokens:
+                variant_tokens.append(low)
+        elif len(low) >= 2:
+            if low not in core_tokens:
+                core_tokens.append(low)
+
+    return clean_product, core_tokens, variant_tokens
+
 
 def detect_product_category(
     title: str,
@@ -445,36 +412,49 @@ def detect_product_category(
     return "general_goods"
 
 
-def _fallback_subreddits(
+def _select_target_subreddits(
+    clean_product: str,
     title: str,
     bullets: list[str] | None = None,
     product_category: str = "general_goods",
 ) -> list[str]:
-    """Fallback subreddit list if post search returns no discoverable subreddits."""
+    """Select the top 4-5 high-yield subreddits (brand-specific + category-specific)."""
+    subreddits: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sub: str) -> None:
+        key = sub.lower()
+        if sub and key not in seen:
+            seen.add(key)
+            subreddits.append(sub)
+
+    low_prod = f"{clean_product} {title}".lower()
+    for brand_kw, subs in _BRAND_SUBREDDIT_MAP:
+        if brand_kw in low_prod:
+            for s in subs:
+                _add(s)
+
     cat = product_category or detect_product_category(title, bullets)
-    if cat in {"beauty_personal_care", "sensitive_beauty"}:
-        return ["IndianSkincareAddicts", "SkincareAddiction", "AsianBeauty"]
-    if cat == "cooling_appliance":
-        return ["AirConditioners", "india", "GadgetsIndia"]
-    if cat == "home_appliance":
-        return ["Appliances", "BuyItForLife", "india"]
-    if cat == "footwear_apparel":
-        return ["Sneakers", "IndianFashionAddicts", "RunningShoeGeeks"]
-    if cat == "audio_wearable":
-        return ["headphones", "Earbuds", "GadgetsIndia"]
-    if cat == "laptop_pc":
-        return ["laptops", "LaptopDealsIndia", "GamingLaptops"]
-    if cat == "smartphone_tablet":
-        return ["GadgetsIndia", "Smartphones", "PickAnAndroidForMe", "oneplus"]
-    if cat == "camera_tv":
-        return ["4kTV", "Cameras", "hometheater"]
-    return ["BuyItForLife", "india", "reviews"]
+    cat_defaults = {
+        "beauty_personal_care": ["IndianSkincareAddicts", "SkincareAddiction", "AsianBeauty"],
+        "cooling_appliance": ["AirConditioners", "GadgetsIndia", "india"],
+        "home_appliance": ["Appliances", "BuyItForLife", "india"],
+        "footwear_apparel": ["Sneakers", "RunningShoeGeeks", "IndianFashionAddicts"],
+        "audio_wearable": ["headphones", "Earbuds", "GadgetsIndia", "HeadphoneAdvice"],
+        "laptop_pc": ["laptops", "LaptopDealsIndia", "GamingLaptops"],
+        "smartphone_tablet": ["GadgetsIndia", "Smartphones", "PickAnAndroidForMe", "IndiaTech"],
+        "camera_tv": ["4kTV", "Cameras", "hometheater"],
+        "general_goods": ["BuyItForLife", "GadgetsIndia", "india"],
+    }
+    for s in cat_defaults.get(cat, cat_defaults["general_goods"]):
+        _add(s)
+
+    return subreddits[:5]
 
 
 def select_stackexchange_sites(
     title: str, bullets: list[str] | None = None
 ) -> list[str]:
-    """Map detected domain keywords to relevant Stack Exchange sites."""
     combined = f"{title or ''} {' '.join(bullets or [])}".lower()
     for keywords, sites in _SE_DOMAIN_MAP:
         if any(kw in combined for kw in keywords):
@@ -508,8 +488,7 @@ def _strip_reddit_prefix(raw_id: Any) -> str:
     cleaned = str(raw_id or "").strip()
     if re.match(r"^t[1-6]_", cleaned, re.IGNORECASE):
         cleaned = cleaned[3:]
-    cleaned = re.sub(r"[^a-zA-Z0-9]", "", cleaned)
-    return cleaned
+    return re.sub(r"[^a-zA-Z0-9]", "", cleaned)
 
 
 def is_valid_reddit_url(url: str) -> bool:
@@ -522,16 +501,13 @@ def _build_reddit_permalink(
     post_id: str = "",
     comment_id: str = "",
 ) -> str:
-    """Build and strictly validate a canonical Reddit discussion URL with a real post ID.
-
-    Returns "" if no valid /r/{sub}/comments/{post_id}/... URL can be guaranteed.
-    """
+    """Build and strictly validate a canonical Reddit URL with a real post ID."""
     clean_link = (permalink or "").strip()
     candidate = ""
     if clean_link:
         if clean_link.startswith(("http://", "https://")):
             candidate = re.sub(
-                r"^https?://(?:old\.|np\.|m\.)?reddit\.com",
+                r"^https?://(?:www\.|old\.|np\.|m\.)?reddit(?:media)?\.com",
                 "https://www.reddit.com",
                 clean_link,
                 flags=re.IGNORECASE,
@@ -574,63 +550,134 @@ def _extract_host(url: str) -> str:
         return ""
 
 
-def _parse_iso_timestamp(value: Any) -> float:
-    if not value:
-        return 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip()
-    if not text:
-        return 0.0
-    try:
-        if text.endswith("Z"):
-            text = text[:-1] + "+00:00"
-        return datetime.fromisoformat(text).timestamp()
-    except ValueError:
-        return 0.0
+def _friendly_forum_label(domain: str) -> str:
+    clean = (domain or "").lower().strip()
+    for host, label in _REPUTED_FORUM_LABELS.items():
+        if clean == host or clean.endswith(f".{host}"):
+            return label
+    return clean or "Forum"
 
 
 # =========================================================================
-# Source 1: Arctic Shift Native Posts + Preserved Reply Trees + Author Check
+# Multi-Backend DDGS Web Search (Rate-Limit Safe & Engine Fallback)
 # =========================================================================
+_BACKEND_LOCKS: dict[str, asyncio.Lock] = {}
+_BACKEND_LAST_TS: dict[str, float] = {}
+_BACKEND_MIN_GAP = 0.55
+
+
+def _get_backend_lock(name: str) -> asyncio.Lock:
+    lock = _BACKEND_LOCKS.get(name)
+    if lock is None:
+        lock = asyncio.Lock()
+        _BACKEND_LOCKS[name] = lock
+    return lock
+
+
+async def _ddgs_search_safe(
+    query: str,
+    max_results: int = 8,
+    backends: tuple[str, ...] = ("yahoo", "duckduckgo", "bing"),
+) -> list[dict[str, Any]]:
+    """Run DDGS web search across resilient backends without cross-blocking engines."""
+    if not (query or "").strip():
+        return []
+
+    def _run_one(backend_name: str, timeout_s: int) -> list[dict[str, Any]]:
+        try:
+            from ddgs import DDGS  # type: ignore[import-not-found]
+        except ImportError:
+            try:
+                from duckduckgo_search import DDGS  # type: ignore[import-not-found]
+            except ImportError:
+                return []
+
+        out: list[dict[str, Any]] = []
+        with DDGS(timeout=timeout_s) as ddgs:
+            for row in ddgs.text(query, max_results=max_results, backend=backend_name):
+                if isinstance(row, dict):
+                    out.append(row)
+        return out
+
+    for backend_name in backends:
+        lock = _get_backend_lock(backend_name)
+        async with lock:
+            last_ts = _BACKEND_LAST_TS.get(backend_name, 0.0)
+            gap = time.time() - last_ts
+            if gap < _BACKEND_MIN_GAP:
+                await asyncio.sleep(_BACKEND_MIN_GAP - gap)
+            _BACKEND_LAST_TS[backend_name] = time.time()
+            try:
+                rows = await asyncio.wait_for(
+                    asyncio.to_thread(_run_one, backend_name, 6),
+                    timeout=DDGS_TIMEOUT_SECONDS,
+                )
+                if rows:
+                    return rows
+            except Exception as exc:
+                logger.debug(
+                    "ddgs backend=%s failed for '%s': %s",
+                    backend_name,
+                    query[:50],
+                    exc,
+                )
+    return []
+
+
+# =========================================================================
+# Source 1: Arctic Shift + Reddit Public JSON + DDGS Reddit Engine
+# =========================================================================
+async def _arctic_get_json(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, Any],
+    timeout: float = REQUEST_TIMEOUT_SECONDS,
+) -> Any:
+    """GET Arctic Shift endpoint with a single fast retry on transient 422/5xx overload."""
+    for attempt in range(2):
+        try:
+            resp = await client.get(url, params=params, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code in {422, 429, 502, 503, 504} and attempt == 0:
+                await asyncio.sleep(0.35)
+                continue
+            logger.debug("Arctic Shift HTTP %s for %s", resp.status_code, url)
+            return None
+        except (httpx.HTTPError, ValueError, asyncio.TimeoutError) as exc:
+            if attempt == 0:
+                await asyncio.sleep(0.25)
+                continue
+            logger.debug("Arctic Shift request failed (%s): %s", url, exc)
+            return None
+    return None
+
+
 async def _fetch_arctic_posts(
     client: httpx.AsyncClient,
     title_query: str,
-    subreddit: str = "",
-    limit: int = 15,
+    subreddit: str,
+    limit: int = 10,
 ) -> list[dict[str, Any]]:
-    # Arctic Shift /api/posts/search requires subreddit or author when filtering by title.
+    """Query Arctic Shift /api/posts/search directly within a target subreddit."""
     if not title_query.strip() or not subreddit.strip():
         return []
-    params: dict[str, Any] = {
-        "subreddit": subreddit.strip(),
-        "title": title_query.strip(),
-        "after": "2023-01-01",
-        "limit": limit,
-        "sort": "desc",
-    }
-    try:
-        resp = await client.get(
-            ARCTIC_SHIFT_POSTS_URL,
-            params=params,
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        if resp.status_code != 200:
-            logger.warning(
-                "Arctic Shift posts search HTTP %s for r/%s '%s'",
-                resp.status_code,
-                subreddit,
-                title_query,
-            )
-            return []
-        payload = resp.json()
-        if isinstance(payload, dict):
-            rows = payload.get("data", [])
-            return rows if isinstance(rows, list) else []
-        return payload if isinstance(payload, list) else []
-    except (httpx.HTTPError, ValueError, asyncio.TimeoutError) as exc:
-        logger.warning("Arctic Shift posts search failed for '%s': %s", title_query, exc)
-        return []
+    payload = await _arctic_get_json(
+        client,
+        ARCTIC_SHIFT_POSTS_URL,
+        {
+            "subreddit": subreddit.strip(),
+            "title": title_query.strip(),
+            "after": "2023-01-01",
+            "limit": limit,
+            "sort": "desc",
+            "fields": POST_FIELDS,
+        },
+    )
+    if isinstance(payload, dict):
+        rows = payload.get("data", [])
+        return rows if isinstance(rows, list) else []
+    return payload if isinstance(payload, list) else []
 
 
 async def _fetch_reddit_public_posts(
@@ -638,7 +685,7 @@ async def _fetch_reddit_public_posts(
     query: str,
     limit: int = 15,
 ) -> list[dict[str, Any]]:
-    """Lightweight Reddit JSON search fallback if Arctic Shift post search is sparse."""
+    """Query Reddit's public search.json across all subreddits."""
     if not query.strip():
         return []
     try:
@@ -655,18 +702,17 @@ async def _fetch_reddit_public_posts(
             if isinstance(payload, dict)
             else []
         )
-        out: list[dict[str, Any]] = []
-        for child in children:
-            data = child.get("data") if isinstance(child, dict) else None
-            if isinstance(data, dict):
-                out.append(data)
-        return out
+        return [
+            child["data"]
+            for child in children
+            if isinstance(child, dict) and isinstance(child.get("data"), dict)
+        ]
     except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
         return []
 
 
 def _extract_direct_replies(node: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return immediate child comment dicts from an Arctic Shift / Reddit node."""
+    """Return immediate child comment dicts from an Arctic Shift or Reddit tree node."""
     raw_replies = node.get("replies")
     children: list[Any] = []
     if isinstance(raw_replies, list):
@@ -698,7 +744,7 @@ def _analyze_reply_consensus(
     parent_score: int,
     direct_replies: list[dict[str, Any]],
 ) -> tuple[str, int, int, int, str]:
-    """Inspect direct replies to measure whether the community agrees or pushes back."""
+    """Measure community agreement or pushback across direct comment replies."""
     agree_count = 0
     disagree_count = 0
     best_reply_excerpt = ""
@@ -716,7 +762,6 @@ def _analyze_reply_consensus(
             agree_count += 1
         elif is_disagree and not is_agree:
             disagree_count += 1
-            # Strong pushback if disagreeing reply has more upvotes than parent
             if rep_score > max(3, parent_score):
                 disagree_count += 1
 
@@ -747,7 +792,7 @@ def _walk_comment_tree_with_context(
     is_alt_thread: bool,
     depth: int = 0,
 ) -> None:
-    """Recursively traverse Arctic Shift comment trees while preserving reply consensus."""
+    """Recursively traverse Arctic Shift / Reddit comment trees preserving reply consensus."""
     if isinstance(node, list):
         for child in node:
             _walk_comment_tree_with_context(
@@ -774,8 +819,20 @@ def _walk_comment_tree_with_context(
             depth=depth,
         )
         return
-    if "data" in node and isinstance(node["data"], dict) and "body" in node["data"]:
-        node = node["data"]
+    if "data" in node and isinstance(node["data"], dict):
+        if isinstance(node["data"].get("children"), list):
+            _walk_comment_tree_with_context(
+                node["data"]["children"],
+                out,
+                post_id=post_id,
+                post_title=post_title,
+                fallback_subreddit=fallback_subreddit,
+                is_alt_thread=is_alt_thread,
+                depth=depth,
+            )
+            return
+        if "body" in node["data"]:
+            node = node["data"]
 
     direct_replies = _extract_direct_replies(node)
     body = (node.get("body") or "").strip()
@@ -794,11 +851,8 @@ def _walk_comment_tree_with_context(
             consensus, agree_n, disagree_n, reply_n, top_reply = _analyze_reply_consensus(
                 score, direct_replies
             )
-            # Always attach thread context for product matching while keeping clean body for display
             context_text = (
-                f"[r/{subreddit}: {post_title}] {body}"
-                if post_title
-                else body
+                f"[r/{subreddit}: {post_title}] {body}" if post_title else body
             )
             out.append(
                 {
@@ -825,7 +879,6 @@ def _walk_comment_tree_with_context(
                 }
             )
 
-    # Recurse into replies up to depth 3
     if depth < 3:
         for child in direct_replies:
             _walk_comment_tree_with_context(
@@ -839,45 +892,60 @@ def _walk_comment_tree_with_context(
             )
 
 
-async def _fetch_arctic_comment_tree(
+async def _fetch_reddit_comment_tree(
     client: httpx.AsyncClient,
     post_id: str,
     post_title: str,
     fallback_subreddit: str,
     is_alt_thread: bool,
 ) -> list[dict[str, Any]]:
+    """Fetch comment tree via Arctic Shift (link_id=t3_<id>), with Reddit JSON fallback."""
     clean_id = _strip_reddit_prefix(post_id)
     if not clean_id:
         return []
 
-    try:
-        resp = await client.get(
-            ARCTIC_SHIFT_TREE_URL,
-            params={"link_id": clean_id, "limit": 40},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        if resp.status_code != 200:
-            logger.warning(
-                "Arctic Shift comment tree HTTP %s for link_id=%s",
-                resp.status_code,
-                clean_id,
-            )
-            return []
-        payload = resp.json()
-    except (httpx.HTTPError, ValueError, asyncio.TimeoutError) as exc:
-        logger.warning("Arctic Shift tree failed for link_id=%s: %s", clean_id, exc)
-        return []
-
     normalized: list[dict[str, Any]] = []
-    _walk_comment_tree_with_context(
-        payload,
-        normalized,
-        post_id=clean_id,
-        post_title=post_title,
-        fallback_subreddit=fallback_subreddit,
-        is_alt_thread=is_alt_thread,
-        depth=0,
+
+    # Primary: Arctic Shift /api/comments/tree with canonical t3_ prefix
+    payload = await _arctic_get_json(
+        client,
+        ARCTIC_SHIFT_TREE_URL,
+        {"link_id": f"t3_{clean_id}", "limit": 50},
     )
+    if payload:
+        _walk_comment_tree_with_context(
+            payload,
+            normalized,
+            post_id=clean_id,
+            post_title=post_title,
+            fallback_subreddit=fallback_subreddit,
+            is_alt_thread=is_alt_thread,
+            depth=0,
+        )
+
+    # Fallback for brand-new posts not yet archived in Arctic Shift: public Reddit post JSON
+    if not normalized:
+        try:
+            resp = await client.get(
+                REDDIT_COMMENTS_URL.format(post_id=clean_id),
+                params={"limit": 30, "depth": 3, "sort": "top"},
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            if resp.status_code == 200:
+                raw_listing = resp.json()
+                if isinstance(raw_listing, list) and len(raw_listing) >= 2:
+                    _walk_comment_tree_with_context(
+                        raw_listing[1],
+                        normalized,
+                        post_id=clean_id,
+                        post_title=post_title,
+                        fallback_subreddit=fallback_subreddit,
+                        is_alt_thread=is_alt_thread,
+                        depth=0,
+                    )
+        except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
+            pass
+
     return normalized
 
 
@@ -886,131 +954,69 @@ async def _fetch_arctic_comments_by_subreddit(
     subreddit: str,
     query: str,
 ) -> list[dict[str, Any]]:
+    """Direct Arctic Shift comment-body search inside a targeted subreddit."""
     clean_sub = (subreddit or "").strip()
-    if not clean_sub or not query:
+    if not clean_sub or not query.strip():
         return []
 
-    try:
-        resp = await client.get(
-            ARCTIC_SHIFT_COMMENTS_URL,
-            params={
-                "subreddit": clean_sub,
-                "body": query,
-                "after": "2025-01-01",
-                "limit": 20,
-                "sort": "desc",
-                "fields": COMMENT_FIELDS,
-            },
-            timeout=REQUEST_TIMEOUT_SECONDS,
+    payload = await _arctic_get_json(
+        client,
+        ARCTIC_SHIFT_COMMENTS_URL,
+        {
+            "subreddit": clean_sub,
+            "body": query.strip(),
+            "after": "2023-01-01",
+            "limit": 20,
+            "sort": "desc",
+            "fields": COMMENT_FIELDS,
+        },
+    )
+    rows = (
+        payload.get("data", [])
+        if isinstance(payload, dict)
+        else (payload if isinstance(payload, list) else [])
+    )
+    normalized: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        body = (item.get("body") or "").strip()
+        sub = str(item.get("subreddit") or clean_sub).strip()
+        comment_id = _strip_reddit_prefix(item.get("id"))
+        post_id = _strip_reddit_prefix(item.get("link_id"))
+        permalink = _build_reddit_permalink(
+            str(item.get("permalink") or ""),
+            sub,
+            post_id=post_id,
+            comment_id=comment_id,
         )
-        if resp.status_code != 200:
-            return []
-        payload = resp.json()
-        rows = (
-            payload.get("data", [])
-            if isinstance(payload, dict)
-            else (payload if isinstance(payload, list) else [])
+        if not body or not permalink:
+            continue
+        normalized.append(
+            {
+                "source": "reddit",
+                "community": sub,
+                "title": f"r/{sub} discussion",
+                "text": body,
+                "display_text": body,
+                "raw_body": body,
+                "thread_matched": True,
+                "author": str(item.get("author") or "").strip(),
+                "score": _safe_int(item.get("score"), 0),
+                "created_utc": _safe_float(item.get("created_utc"), 0.0),
+                "controversiality": _safe_int(item.get("controversiality"), 0),
+                "permalink": permalink,
+                "post_id": post_id,
+                "comment_id": comment_id,
+                "reply_count": 0,
+                "reply_agreement": "none",
+                "agreeing_replies": 0,
+                "disagreeing_replies": 0,
+                "top_reply_excerpt": "",
+                "is_alternative_thread": _is_alternative_text(body),
+            }
         )
-        normalized: list[dict[str, Any]] = []
-        for item in rows:
-            if not isinstance(item, dict):
-                continue
-            body = (item.get("body") or "").strip()
-            sub = str(item.get("subreddit") or clean_sub).strip()
-            comment_id = _strip_reddit_prefix(item.get("id"))
-            post_id = _strip_reddit_prefix(item.get("link_id"))
-            permalink = _build_reddit_permalink(
-                str(item.get("permalink") or ""),
-                sub,
-                post_id=post_id,
-                comment_id=comment_id,
-            )
-            if not body or not permalink:
-                continue
-            normalized.append(
-                {
-                    "source": "reddit",
-                    "community": sub,
-                    "title": f"r/{sub} discussion",
-                    "text": body,
-                    "display_text": body,
-                    "raw_body": body,
-                    "thread_matched": True,
-                    "author": str(item.get("author") or "").strip(),
-                    "score": _safe_int(item.get("score"), 0),
-                    "created_utc": _safe_float(item.get("created_utc"), 0.0),
-                    "controversiality": _safe_int(item.get("controversiality"), 0),
-                    "permalink": permalink,
-                    "post_id": post_id,
-                    "comment_id": comment_id,
-                    "reply_count": 0,
-                    "reply_agreement": "none",
-                    "agreeing_replies": 0,
-                    "disagreeing_replies": 0,
-                    "top_reply_excerpt": "",
-                    "is_alternative_thread": _is_alternative_text(body),
-                }
-            )
-        return normalized
-    except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
-        return []
-
-
-_WEB_REVIEW_SIGNAL_RE = re.compile(
-    r"\b(?:pros|cons|verdict|battery|camera|display|performance|cooling|heating|"
-    r"build|hinge|comfort|sound|anc|noise|durability|issue|problem|complaint|"
-    r"worth|recommend|disappoint|impressive|solid|weak|flaw|drawback|charging)\b",
-    re.IGNORECASE,
-)
-
-
-async def _fetch_web_article_excerpt(
-    client: httpx.AsyncClient,
-    url: str,
-    core_tokens: list[str],
-    variant_tokens: list[str],
-) -> str:
-    """Fetch high-signal pros/cons/verdict sentences from a public HTTP 200 review or forum page."""
-    try:
-        resp = await client.get(url, timeout=3.2, follow_redirects=True)
-        if resp.status_code != 200 or "text/html" not in resp.headers.get("content-type", "").lower():
-            return ""
-        raw = resp.text[:350_000]
-        # Strip scripts, styles, nav, header, footer
-        cleaned = re.sub(
-            r"<(?:script|style|noscript|svg|nav|header|footer)[^>]*>.*?</(?:script|style|noscript|svg|nav|header|footer)>",
-            " ",
-            raw,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-        # Extract meaningful paragraphs/list items
-        blocks = re.findall(r"<(?:p|li)[^>]*>(.*?)</(?:p|li)>", cleaned, re.DOTALL | re.IGNORECASE)
-        scored_sents: list[tuple[float, str]] = []
-        seen_s: set[str] = set()
-        for blk in blocks[:120]:
-            txt = _clean_html_text(blk)
-            if len(txt) < 45 or len(txt) > 360:
-                continue
-            if re.search(r"\b(?:cookie|privacy\s+policy|subscribe|sign\s+up|advertisement|all\s+rights\s+reserved)\b", txt, re.IGNORECASE):
-                continue
-            key = txt[:65].lower()
-            if key in seen_s:
-                continue
-            seen_s.add(key)
-            p_m = compute_product_match(txt, core_tokens, variant_tokens)
-            sig_hits = len(_WEB_REVIEW_SIGNAL_RE.findall(txt))
-            if sig_hits == 0 and p_m < 0.35:
-                continue
-            score = sig_hits * 1.2 + p_m * 3.0
-            scored_sents.append((score, txt))
-
-        if not scored_sents:
-            return ""
-        scored_sents.sort(key=lambda x: x[0], reverse=True)
-        picked = [s for _, s in scored_sents[:2]]
-        return " ".join(picked)[:460]
-    except Exception:
-        return ""
+    return normalized
 
 
 async def _fetch_reddit_source(
@@ -1022,219 +1028,279 @@ async def _fetch_reddit_source(
     variant_tokens: list[str],
     product_category: str = "general_goods",
 ) -> list[dict[str, Any]]:
-    """Source 1: Multi-query Yahoo Reddit+Forum+Review discovery -> Arctic Shift comment trees + article enrichment."""
+    """Multi-channel Reddit discovery (Arctic Shift + Reddit JSON + DDGS) -> Comment Trees + OP Reviews."""
     short_query = " ".join(clean_product.split()[:4])
-    use_serper = bool(os.getenv("SERPER_API_KEY", "").strip())
-
-    # Query 1: Plain-word Reddit + owner opinions + problems (NO 'site:' or 'OR' operators — Yahoo rejects them!)
-    q1 = f"{short_query} reddit opinions problems"
-    search_rows = (
-        await _serper_search(client, f"site:reddit.com {short_query} review", num_results=10)
-        if use_serper
-        else await _ddgs_search_safe(q1, max_results=10, backends=("yahoo",))
+    broader_query = (
+        " ".join(short_query.split()[:3]) if len(short_query.split()) >= 4 else short_query
     )
-
-    discovered_posts: list[tuple[float, str, str, str, bool, str, str]] = []
-    unified_items: list[dict[str, Any]] = []
-    seen_post_ids: set[str] = set()
-    seen_web_urls: set[str] = set()
+    target_subs = _select_target_subreddits(clean_product, title, bullets, product_category)
     now_ts = time.time()
 
-    skip_store_hosts = {
-        "amazon.in", "amazon.com", "flipkart.com", "croma.com", "myntra.com",
-        "nykaa.com", "reliancedigital.in", "tatacliq.com", "vijaysales.com",
-        "bestbuy.com", "walmart.com", "youtube.com",
-    }
+    # Step 1: Discover Reddit posts across ALL 3 channels in parallel!
+    discovery_tasks: list[Any] = [
+        _fetch_reddit_public_posts(client, short_query, limit=15),
+        _ddgs_search_safe(
+            f"site:reddit.com {short_query}",
+            max_results=10,
+            backends=("duckduckgo", "bing", "brave"),
+        ),
+        _ddgs_search_safe(
+            f"{short_query} reddit review",
+            max_results=10,
+            backends=("yahoo", "duckduckgo"),
+        ),
+    ]
+    for sub in target_subs[:4]:
+        discovery_tasks.append(_fetch_arctic_posts(client, short_query, sub, limit=10))
 
-    def _ingest_search_rows(rows: list[dict[str, Any]]) -> None:
-        for idx, row in enumerate(rows):
+    discovery_results = await asyncio.gather(*discovery_tasks, return_exceptions=True)
+
+    # Deduplicated discovered posts: post_id -> dict
+    posts_by_id: dict[str, dict[str, Any]] = {}
+
+    def _register_post(
+        *,
+        pid: str,
+        sub: str,
+        ptitle: str,
+        selftext: str,
+        permalink: str,
+        author: str,
+        score: int,
+        num_comments: int,
+        created_utc: float,
+        source_rank_bonus: float = 0.0,
+    ) -> None:
+        clean_pid = _strip_reddit_prefix(pid)
+        if not clean_pid:
+            return
+        canon_url = _build_reddit_permalink(permalink, sub, post_id=clean_pid)
+        if not canon_url:
+            return
+        haystack = f"{ptitle} {selftext[:240]} {canon_url}".strip()
+        p_match = compute_product_match(haystack, core_tokens, variant_tokens)
+        min_match = 0.45 if variant_tokens else 0.35
+        if p_match < min_match:
+            return
+
+        is_alt = _is_alternative_text(f"{ptitle} {selftext[:240]}")
+        rank = (
+            p_match * 12.0
+            + min(num_comments, 80) * 0.08
+            + min(max(score, 0), 100) * 0.04
+            + source_rank_bonus
+        )
+        existing = posts_by_id.get(clean_pid)
+        if existing is None or rank > existing["rank"]:
+            posts_by_id[clean_pid] = {
+                "post_id": clean_pid,
+                "subreddit": sub,
+                "title": re.sub(r"\s+", " ", ptitle).strip(),
+                "selftext": re.sub(r"\s+", " ", selftext).strip(),
+                "permalink": canon_url,
+                "author": author.strip(),
+                "score": score,
+                "num_comments": num_comments,
+                "created_utc": created_utc,
+                "is_alt": is_alt,
+                "p_match": p_match,
+                "rank": rank,
+            }
+        elif existing and not existing["selftext"] and selftext.strip():
+            existing["selftext"] = re.sub(r"\s+", " ", selftext).strip()
+
+    # Ingest Reddit public JSON + Arctic Shift native post objects
+    native_batches = [discovery_results[0]] + list(discovery_results[3:])
+    for batch in native_batches:
+        if not isinstance(batch, list):
+            continue
+        for post in batch:
+            if not isinstance(post, dict):
+                continue
+            _register_post(
+                pid=str(post.get("id") or ""),
+                sub=str(post.get("subreddit") or ""),
+                ptitle=str(post.get("title") or ""),
+                selftext=str(post.get("selftext") or ""),
+                permalink=str(post.get("permalink") or ""),
+                author=str(post.get("author") or ""),
+                score=_safe_int(post.get("score"), 1),
+                num_comments=_safe_int(post.get("num_comments"), 0),
+                created_utc=_safe_float(post.get("created_utc"), now_ts),
+                source_rank_bonus=2.0,
+            )
+
+    # Ingest DDGS Reddit search rows (both site:reddit.com and plain yahoo)
+    for ddgs_batch in (discovery_results[1], discovery_results[2]):
+        if not isinstance(ddgs_batch, list):
+            continue
+        for idx, row in enumerate(ddgs_batch):
             if not isinstance(row, dict):
                 continue
             url = str(row.get("href") or row.get("url") or "").strip()
-            if not url.startswith("http"):
-                continue
             norm_url = re.sub(
                 r"^https?://(?:www\.|old\.|np\.|m\.)?reddit(?:media)?\.com",
                 "https://www.reddit.com",
                 url,
                 flags=re.IGNORECASE,
             )
-            r_title = re.sub(r"\s+", " ", str(row.get("title") or "").strip())
-            r_body = re.sub(r"\s+", " ", str(row.get("body") or "").strip())
-            full_text = f"{r_title}\n{r_body} {norm_url}".strip()
-
             m = re.search(
                 r"reddit\.com/r/([A-Za-z0-9_]+)/comments/([a-z0-9]{4,12})",
                 norm_url,
                 re.IGNORECASE,
             )
-            if m:
-                sub, pid = m.group(1), _strip_reddit_prefix(m.group(2))
-                if not pid or pid in seen_post_ids:
+            if not m:
+                continue
+            _register_post(
+                pid=m.group(2),
+                sub=m.group(1),
+                ptitle=str(row.get("title") or ""),
+                selftext=str(row.get("body") or ""),
+                permalink=norm_url,
+                author="",
+                score=8,
+                num_comments=10,
+                created_utc=now_ts,
+                source_rank_bonus=max(0.0, 1.5 - idx * 0.15),
+            )
+
+    # If still 0 posts and query had 4 words, try a broader 3-word Arctic Shift + Reddit JSON pass
+    if not posts_by_id and broader_query != short_query:
+        retry_tasks = [
+            _fetch_reddit_public_posts(client, broader_query, limit=12),
+            *[_fetch_arctic_posts(client, broader_query, sub, limit=8) for sub in target_subs[:3]],
+        ]
+        retry_batches = await asyncio.gather(*retry_tasks, return_exceptions=True)
+        for batch in retry_batches:
+            if not isinstance(batch, list):
+                continue
+            for post in batch:
+                if not isinstance(post, dict):
                     continue
-                p_match = compute_product_match(full_text, core_tokens, variant_tokens)
-                min_thread_match = 0.50 if variant_tokens else 0.35
-                if p_match < min_thread_match:
-                    continue
-                permalink = _build_reddit_permalink(norm_url, sub, post_id=pid)
-                if not permalink:
-                    continue
-                seen_post_ids.add(pid)
-                is_alt = _is_alternative_text(full_text)
-                contrib = p_match * (10.0 - min(idx, 8) * 0.5)
-                discovered_posts.append(
-                    (contrib, pid, r_title, sub, is_alt, r_body, permalink)
+                _register_post(
+                    pid=str(post.get("id") or ""),
+                    sub=str(post.get("subreddit") or ""),
+                    ptitle=str(post.get("title") or ""),
+                    selftext=str(post.get("selftext") or ""),
+                    permalink=str(post.get("permalink") or ""),
+                    author=str(post.get("author") or ""),
+                    score=_safe_int(post.get("score"), 1),
+                    num_comments=_safe_int(post.get("num_comments"), 0),
+                    created_utc=_safe_float(post.get("created_utc"), now_ts),
                 )
-            else:
-                domain = _extract_host(norm_url)
-                if "reddit.com" in domain or any(
-                    domain == d or domain.endswith(f".{d}") for d in skip_store_hosts
-                ):
-                    continue
-                if url in seen_web_urls:
-                    continue
-                text = (
-                    f"{r_title}: {r_body}".strip(": ")
-                    if r_title and r_body
-                    else (r_title or r_body)
-                )
-                if len(text) >= 40:
-                    seen_web_urls.add(url)
-                    unified_items.append(
-                        {
-                            "source": "exa",
-                            "community": domain or "forum",
-                            "title": r_title or domain,
-                            "text": text,
-                            "display_text": text,
-                            "score": 8,
-                            "created_utc": now_ts,
-                            "permalink": url,
-                            "reply_agreement": "none",
-                            "is_alternative_thread": _is_alternative_text(text),
-                        }
-                    )
 
-    _ingest_search_rows(search_rows)
-
-    # Query 2: Broaden to independent review/forum sites (GSMArena, XDA, RTINGS, TechRadar, SoundGuys, etc.)
-    # and additional Reddit threads whenever Q1 found fewer than 2 Reddit threads or fewer than 4 web items
-    if (len(discovered_posts) < 2 or len(unified_items) < 4) and not use_serper:
-        q2 = f"{short_query} review" if len(discovered_posts) >= 1 else f"{short_query} reddit review"
-        rows_q2 = await _ddgs_search_safe(q2, max_results=10, backends=("yahoo",))
-        _ingest_search_rows(rows_q2)
-
-    # Query 3: If STILL 0 Reddit threads found, try broader model name + 'reddit' (drops 4th qualifier like 8K/5G)
-    if not discovered_posts and not use_serper:
-        broader_q = (
-            " ".join(short_query.split()[:3])
-            if len(short_query.split()) >= 4
-            else short_query
-        )
-        rows_q3 = await _ddgs_search_safe(
-            f"{broader_q} reddit",
-            max_results=8,
-            backends=("yahoo",),
-        )
-        _ingest_search_rows(rows_q3)
-
-    # Query 4 (only if still 0 web/forum review items at all): clean '<product> review'
-    if not unified_items and not discovered_posts and not use_serper:
-        rows_q4 = await _ddgs_search_safe(
-            f"{short_query} review",
-            max_results=8,
-            backends=("yahoo",),
-        )
-        _ingest_search_rows(rows_q4)
-
-    # Prepare Arctic Shift comment trees on top 4 discovered Reddit posts
-    discovered_posts.sort(key=lambda x: x[0], reverse=True)
-    alt_posts = [p for p in discovered_posts if p[4]]
-    reg_posts = [p for p in discovered_posts if not p[4]]
-    candidate_tree_posts = (reg_posts[:3] + alt_posts[:1]) if alt_posts else discovered_posts[:4]
-    if len(candidate_tree_posts) < 4:
-        chosen_ids = {p[1] for p in candidate_tree_posts}
-        for p in discovered_posts:
-            if p[1] not in chosen_ids:
-                candidate_tree_posts.append(p)
-                chosen_ids.add(p[1])
-                if len(candidate_tree_posts) >= 4:
+    # Pick top 5 posts (ensuring at least 1 comparison/alternative thread if discovered)
+    ranked_posts = sorted(posts_by_id.values(), key=lambda p: p["rank"], reverse=True)
+    alt_posts = [p for p in ranked_posts if p["is_alt"]]
+    reg_posts = [p for p in ranked_posts if not p["is_alt"]]
+    selected_posts = (reg_posts[:4] + alt_posts[:1]) if alt_posts else ranked_posts[:5]
+    if len(selected_posts) < 5:
+        chosen_ids = {p["post_id"] for p in selected_posts}
+        for p in ranked_posts:
+            if p["post_id"] not in chosen_ids:
+                selected_posts.append(p)
+                chosen_ids.add(p["post_id"])
+                if len(selected_posts) >= 5:
                     break
 
-    # Pick top 3 product-matched web review/forum pages to enrich with real article excerpts
-    enrichable_web = [
-        item
-        for item in unified_items
-        if item.get("source") == "exa"
-        and compute_product_match(
-            f"{item.get('title', '')} {item.get('text', '')} {item.get('permalink', '')}",
-            core_tokens,
-            variant_tokens,
-        )
-        >= 0.40
-    ][:3]
+    unified_items: list[dict[str, Any]] = []
 
-    # Run Arctic Shift comment trees AND public web review/forum enrichment IN PARALLEL!
-    tree_coros = [
-        _fetch_arctic_comment_tree(client, pid, ptitle, sub, is_alt)
-        for _, pid, ptitle, sub, is_alt, _, _ in candidate_tree_posts
-    ]
-    web_coros = [
-        _fetch_web_article_excerpt(client, str(it.get("permalink") or ""), core_tokens, variant_tokens)
-        for it in enrichable_web
-    ]
-    if tree_coros or web_coros:
-        all_results = await asyncio.gather(
-            *(tree_coros + web_coros),
+    # Step 2: Fetch comment trees (Arctic Shift t3_ + Reddit JSON fallback) in parallel
+    if selected_posts:
+        tree_results = await asyncio.gather(
+            *[
+                _fetch_reddit_comment_tree(
+                    client,
+                    p["post_id"],
+                    p["title"],
+                    p["subreddit"],
+                    p["is_alt"],
+                )
+                for p in selected_posts
+            ],
             return_exceptions=True,
         )
-        tree_results = all_results[: len(tree_coros)]
-        web_results = all_results[len(tree_coros) :]
 
-        for (_, pid, ptitle, sub, is_alt, r_body, permalink), res in zip(
-            candidate_tree_posts, tree_results
-        ):
-            if isinstance(res, list) and res:
-                unified_items.extend(res)
-            elif r_body and len(r_body.split()) >= 10:
+        for post, comments in zip(selected_posts, tree_results):
+            # Include OP's self-post review body when substantive (e.g. "6 months review")
+            selftext = post["selftext"]
+            if (
+                selftext
+                and selftext.lower() not in {"[deleted]", "[removed]"}
+                and len(selftext.split()) >= 22
+            ):
                 unified_items.append(
                     {
                         "source": "reddit",
-                        "community": sub,
-                        "title": ptitle,
-                        "text": f"{ptitle}: {r_body}",
-                        "display_text": f"{ptitle}: {r_body}",
-                        "raw_body": r_body,
+                        "community": post["subreddit"] or "reddit",
+                        "title": post["title"] or f"r/{post['subreddit']} review",
+                        "text": f"[r/{post['subreddit']}: {post['title']}] {selftext}",
+                        "display_text": f"{post['title']}: {selftext}" if post["title"] else selftext,
+                        "raw_body": selftext,
                         "thread_matched": True,
-                        "author": "",
-                        "score": 8,
-                        "created_utc": now_ts,
+                        "author": post["author"],
+                        "score": post["score"],
+                        "created_utc": post["created_utc"],
                         "controversiality": 0,
-                        "permalink": permalink,
-                        "post_id": pid,
+                        "permalink": post["permalink"],
+                        "post_id": post["post_id"],
                         "comment_id": "",
-                        "reply_count": 0,
+                        "reply_count": post["num_comments"],
                         "reply_agreement": "none",
                         "agreeing_replies": 0,
                         "disagreeing_replies": 0,
                         "top_reply_excerpt": "",
-                        "is_alternative_thread": is_alt,
+                        "is_alternative_thread": post["is_alt"],
                     }
                 )
 
-        for item, excerpt in zip(enrichable_web, web_results):
-            if isinstance(excerpt, str) and len(excerpt) >= 80:
-                title_part = str(item.get("title") or "").strip()
-                enriched_text = f"{title_part}: {excerpt}" if title_part else excerpt
-                item["text"] = enriched_text
-                item["display_text"] = excerpt
-                item["score"] = 14
+            if isinstance(comments, list) and comments:
+                unified_items.extend(comments)
+            elif selftext and len(selftext.split()) >= 10:
+                unified_items.append(
+                    {
+                        "source": "reddit",
+                        "community": post["subreddit"] or "reddit",
+                        "title": post["title"],
+                        "text": f"{post['title']}: {selftext}",
+                        "display_text": f"{post['title']}: {selftext}",
+                        "raw_body": selftext,
+                        "thread_matched": True,
+                        "author": post["author"],
+                        "score": post["score"],
+                        "created_utc": post["created_utc"],
+                        "controversiality": 0,
+                        "permalink": post["permalink"],
+                        "post_id": post["post_id"],
+                        "comment_id": "",
+                        "reply_count": post["num_comments"],
+                        "reply_agreement": "none",
+                        "agreeing_replies": 0,
+                        "disagreeing_replies": 0,
+                        "top_reply_excerpt": "",
+                        "is_alternative_thread": post["is_alt"],
+                    }
+                )
+
+    # Step 3: If Reddit comment yield is low, query Arctic Shift comment search directly
+    if len(unified_items) < 6:
+        sub_comment_results = await asyncio.gather(
+            *[
+                _fetch_arctic_comments_by_subreddit(client, sub, broader_query)
+                for sub in target_subs[:3]
+            ],
+            return_exceptions=True,
+        )
+        for batch in sub_comment_results:
+            if isinstance(batch, list):
+                unified_items.extend(batch)
 
     return unified_items
 
 
 # =========================================================================
-# Stage 2: Fast Arctic Shift Reddit Author Check (1 call/author, 2.5s cap)
+# Stage 2: Accurate Reddit Author Authenticity Lookup
+# (Reddit about.json + Arctic Shift recent & earliest comment history)
 # =========================================================================
 async def _lookup_single_reddit_author(
     client: httpx.AsyncClient,
@@ -1250,17 +1316,31 @@ async def _lookup_single_reddit_author(
     meta: dict[str, Any] = {
         "author_checked": False,
         "account_age_days": None,
+        "account_age_is_exact": False,
         "author_karma": None,
         "author_post_count": None,
         "subreddit_diversity": None,
     }
 
     async with sem:
-        # Single fast indexed Arctic Shift call (skips slow 403/429 reddit.com/about.json)
-        try:
-            hist_resp = await client.get(
+        async def _fetch_reddit_about() -> dict[str, Any]:
+            try:
+                resp = await client.get(
+                    REDDIT_USER_ABOUT_URL.format(author=author),
+                    timeout=2.0,
+                )
+                if resp.status_code == 200:
+                    data = resp.json().get("data")
+                    return data if isinstance(data, dict) else {}
+            except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
+                pass
+            return {}
+
+        async def _fetch_arctic_recent() -> list[dict[str, Any]]:
+            payload = await _arctic_get_json(
+                client,
                 ARCTIC_SHIFT_COMMENTS_URL,
-                params={
+                {
                     "author": author,
                     "limit": 20,
                     "sort": "desc",
@@ -1268,38 +1348,88 @@ async def _lookup_single_reddit_author(
                 },
                 timeout=AUTHOR_TIMEOUT_SECONDS,
             )
-            if hist_resp.status_code == 200:
-                h_payload = hist_resp.json()
-                rows = (
-                    h_payload.get("data", [])
-                    if isinstance(h_payload, dict)
-                    else (h_payload if isinstance(h_payload, list) else [])
+            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                return payload["data"]
+            return payload if isinstance(payload, list) else []
+
+        async def _fetch_arctic_earliest() -> float:
+            payload = await _arctic_get_json(
+                client,
+                ARCTIC_SHIFT_COMMENTS_URL,
+                {
+                    "author": author,
+                    "limit": 1,
+                    "sort": "asc",
+                    "fields": "created_utc",
+                },
+                timeout=AUTHOR_TIMEOUT_SECONDS,
+            )
+            rows = (
+                payload.get("data", [])
+                if isinstance(payload, dict)
+                else (payload if isinstance(payload, list) else [])
+            )
+            if rows and isinstance(rows[0], dict):
+                return _safe_float(rows[0].get("created_utc"), 0.0)
+            return 0.0
+
+        about_data, recent_rows, earliest_ts = await asyncio.gather(
+            _fetch_reddit_about(),
+            _fetch_arctic_recent(),
+            _fetch_arctic_earliest(),
+        )
+
+        # 1. Exact Reddit profile metadata (if available)
+        if about_data:
+            created = _safe_float(about_data.get("created_utc"), 0.0)
+            if created > 0:
+                meta["account_age_days"] = max(1, int((now - created) / 86400.0))
+                meta["account_age_is_exact"] = True
+            total_k = about_data.get("total_karma")
+            if total_k is None:
+                lk = _safe_int(about_data.get("link_karma"), 0)
+                ck = _safe_int(about_data.get("comment_karma"), 0)
+                total_k = lk + ck
+            meta["author_karma"] = _safe_int(total_k, 0)
+            meta["author_checked"] = True
+
+        # 2. Arctic Shift recent activity & subreddit diversity
+        if recent_rows:
+            subs = {
+                str(r.get("subreddit") or "").lower()
+                for r in recent_rows
+                if isinstance(r, dict) and r.get("subreddit")
+            }
+            meta["author_post_count"] = len(recent_rows)
+            meta["subreddit_diversity"] = len(subs)
+            meta["author_checked"] = True
+
+            if meta["author_karma"] is None:
+                meta["author_karma"] = sum(
+                    max(0, _safe_int(r.get("score"), 0))
+                    for r in recent_rows
+                    if isinstance(r, dict)
                 )
-                if rows:
-                    subs = {
-                        str(r.get("subreddit") or "").lower()
-                        for r in rows
-                        if isinstance(r, dict) and r.get("subreddit")
-                    }
-                    meta["author_post_count"] = len(rows)
-                    meta["subreddit_diversity"] = len(subs)
-                    meta["author_checked"] = True
-                    timestamps = [
-                        _safe_float(r.get("created_utc"), 0.0)
-                        for r in rows
-                        if isinstance(r, dict) and _safe_float(r.get("created_utc"), 0.0) > 0
-                    ]
-                    if timestamps:
-                        meta["account_age_days"] = max(
-                            1, int((now - min(timestamps)) / 86400.0)
-                        )
-                    meta["author_karma"] = sum(
-                        max(0, _safe_int(r.get("score"), 0))
-                        for r in rows
-                        if isinstance(r, dict)
+
+            if meta["account_age_days"] is None:
+                timestamps = [
+                    _safe_float(r.get("created_utc"), 0.0)
+                    for r in recent_rows
+                    if isinstance(r, dict) and _safe_float(r.get("created_utc"), 0.0) > 0
+                ]
+                if earliest_ts > 0:
+                    timestamps.append(earliest_ts)
+                if timestamps:
+                    meta["account_age_days"] = max(
+                        1, int((now - min(timestamps)) / 86400.0)
                     )
-        except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
-            pass
+                    # Only mark exact if earliest_ts succeeded and user has < 20 comments total
+                    meta["account_age_is_exact"] = bool(
+                        earliest_ts > 0 and len(recent_rows) < 20
+                    )
+        elif earliest_ts > 0 and meta["account_age_days"] is None:
+            meta["account_age_days"] = max(1, int((now - earliest_ts) / 86400.0))
+            meta["author_checked"] = True
 
     _AUTHOR_CACHE[key] = (now, meta)
     return dict(meta)
@@ -1307,9 +1437,9 @@ async def _lookup_single_reddit_author(
 
 async def enrich_reddit_authors(
     candidates: list[dict[str, Any]],
-    max_authors: int = 6,
+    max_authors: int = 8,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Stage 2 Funnel: enrich top 6 pre-filtered Reddit authors via fast Arctic Shift lookup."""
+    """Stage 2 Funnel: verify top Reddit authors via Reddit profile + Arctic Shift history."""
     skip_authors = {"", "[deleted]", "[removed]", "automoderator", "none"}
     unique_authors: list[str] = []
     seen: set[str] = set()
@@ -1350,21 +1480,193 @@ async def enrich_reddit_authors(
 
 
 # =========================================================================
-# Source 2 & 3: Hacker News + StackExchange
+# Source 2: Quora & Reputed Online Discussion Forums + Article Excerpting
+# =========================================================================
+_WEB_REVIEW_SIGNAL_RE = re.compile(
+    r"\b(?:pros|cons|verdict|battery|camera|display|performance|cooling|heating|"
+    r"build|hinge|comfort|sound|anc|noise|durability|issue|problem|complaint|"
+    r"worth|recommend|disappoint|impressive|solid|weak|flaw|drawback|charging|"
+    r"alternative|instead|better\s+than)\b",
+    re.IGNORECASE,
+)
+
+
+async def _fetch_web_article_excerpt(
+    client: httpx.AsyncClient,
+    url: str,
+    core_tokens: list[str],
+    variant_tokens: list[str],
+) -> str:
+    """Fetch high-signal pros/cons/verdict paragraphs from a public review or forum page."""
+    try:
+        resp = await client.get(url, timeout=3.2, follow_redirects=True)
+        if resp.status_code != 200 or "text/html" not in resp.headers.get("content-type", "").lower():
+            return ""
+        raw = resp.text[:350_000]
+        cleaned = re.sub(
+            r"<(?:script|style|noscript|svg|nav|header|footer)[^>]*>.*?</(?:script|style|noscript|svg|nav|header|footer)>",
+            " ",
+            raw,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        blocks = re.findall(r"<(?:p|li)[^>]*>(.*?)</(?:p|li)>", cleaned, re.DOTALL | re.IGNORECASE)
+        scored_sents: list[tuple[float, str]] = []
+        seen_s: set[str] = set()
+        for blk in blocks[:120]:
+            txt = _clean_html_text(blk)
+            if len(txt) < 45 or len(txt) > 360:
+                continue
+            if re.search(
+                r"\b(?:cookie|privacy\s+policy|subscribe|sign\s+up|advertisement|all\s+rights\s+reserved)\b",
+                txt,
+                re.IGNORECASE,
+            ):
+                continue
+            key = txt[:65].lower()
+            if key in seen_s:
+                continue
+            seen_s.add(key)
+            p_m = compute_product_match(txt, core_tokens, variant_tokens)
+            sig_hits = len(_WEB_REVIEW_SIGNAL_RE.findall(txt))
+            if sig_hits == 0 and p_m < 0.35:
+                continue
+            score = sig_hits * 1.2 + p_m * 3.0
+            scored_sents.append((score, txt))
+
+        if not scored_sents:
+            return ""
+        scored_sents.sort(key=lambda x: x[0], reverse=True)
+        return " ".join(s for _, s in scored_sents[:2])[:460]
+    except Exception:
+        return ""
+
+
+async def _fetch_quora_and_forums_source(
+    client: httpx.AsyncClient,
+    clean_product: str,
+    core_tokens: list[str],
+    variant_tokens: list[str],
+) -> list[dict[str, Any]]:
+    """Fetch human reviews from Quora, reputed review forums, and comparison threads."""
+    short_q = " ".join(clean_product.split()[:4])
+    quora_rows, forum_rows, vs_rows = await asyncio.gather(
+        _ddgs_search_safe(
+            f"{short_q} quora review worth buying",
+            max_results=6,
+            backends=("duckduckgo", "yahoo", "bing"),
+        ),
+        _ddgs_search_safe(
+            f"{short_q} review pros cons problems",
+            max_results=8,
+            backends=("yahoo", "duckduckgo", "bing"),
+        ),
+        _ddgs_search_safe(
+            f"{short_q} vs alternative better than",
+            max_results=6,
+            backends=("duckduckgo", "yahoo", "bing"),
+        ),
+        return_exceptions=True,
+    )
+
+    all_rows: list[tuple[dict[str, Any], bool]] = []
+    for batch, is_alt_batch in ((quora_rows, False), (forum_rows, False), (vs_rows, True)):
+        if isinstance(batch, list):
+            for r in batch:
+                if isinstance(r, dict):
+                    all_rows.append((r, is_alt_batch))
+
+    items: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    now_ts = time.time()
+
+    for row, is_alt_batch in all_rows:
+        url = str(row.get("href") or row.get("url") or "").strip()
+        if not url.startswith("http") or url in seen_urls:
+            continue
+        domain = _extract_host(url)
+        if not domain or "reddit.com" in domain:
+            continue
+        if any(domain == d or domain.endswith(f".{d}") for d in _STORE_SKIP_HOSTS):
+            continue
+
+        r_title = re.sub(r"\s+", " ", str(row.get("title") or "").strip())
+        r_body = re.sub(r"\s+", " ", str(row.get("body") or "").strip())
+        text = (
+            f"{r_title}: {r_body}".strip(": ")
+            if r_title and r_body
+            else (r_title or r_body)
+        )
+        if len(text) < 35:
+            continue
+
+        seen_urls.add(url)
+        is_quora = domain == "quora.com" or domain.endswith(".quora.com")
+        label = _friendly_forum_label(domain)
+        is_reputed = any(
+            domain == h or domain.endswith(f".{h}") for h in _REPUTED_FORUM_LABELS
+        )
+
+        items.append(
+            {
+                "source": "quora" if is_quora else "forums",
+                "community": label,
+                "title": r_title or label,
+                "text": text,
+                "display_text": text,
+                "score": 12 if is_reputed else 8,
+                "created_utc": now_ts,
+                "permalink": url,
+                "reply_agreement": "none",
+                "is_reputed_forum": is_reputed,
+                "is_alternative_thread": is_alt_batch or _is_alternative_text(text),
+            }
+        )
+
+    # Enrich top 3 product-matched public review/forum pages with real article paragraphs
+    enrichable = [
+        it
+        for it in items
+        if it["source"] == "forums"
+        and compute_product_match(
+            f"{it['title']} {it['text']} {it['permalink']}",
+            core_tokens,
+            variant_tokens,
+        )
+        >= 0.40
+    ][:3]
+
+    if enrichable:
+        excerpts = await asyncio.gather(
+            *[
+                _fetch_web_article_excerpt(
+                    client, it["permalink"], core_tokens, variant_tokens
+                )
+                for it in enrichable
+            ],
+            return_exceptions=True,
+        )
+        for it, excerpt in zip(enrichable, excerpts):
+            if isinstance(excerpt, str) and len(excerpt) >= 80:
+                t = str(it.get("title") or "").strip()
+                it["text"] = f"{t}: {excerpt}" if t else excerpt
+                it["display_text"] = excerpt
+                it["score"] = 14
+
+    return items
+
+
+# =========================================================================
+# Source 3 & 4: Hacker News + StackExchange
 # =========================================================================
 async def _fetch_hackernews_source(
     client: httpx.AsyncClient,
     clean_product: str,
 ) -> list[dict[str, Any]]:
-    """Source 2: Hacker News comments via Algolia search API."""
+    """Hacker News comments via Algolia search API."""
     try:
         resp = await client.get(
             HN_ALGOLIA_URL,
-            params={
-                "query": clean_product,
-                "tags": "comment",
-                "hitsPerPage": 15,
-            },
+            params={"query": clean_product, "tags": "comment", "hitsPerPage": 12},
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
         if resp.status_code != 200:
@@ -1379,12 +1681,10 @@ async def _fetch_hackernews_source(
         if not isinstance(hit, dict):
             continue
         comment_text = _clean_html_text(str(hit.get("comment_text") or ""))
-        if not comment_text:
+        object_id = str(hit.get("objectID") or "").strip()
+        if not comment_text or not object_id:
             continue
         story_title = str(hit.get("story_title") or "").strip()
-        object_id = str(hit.get("objectID") or "").strip()
-        if not object_id:
-            continue
         raw_points = hit.get("points")
         score = _safe_int(raw_points, 2) if raw_points is not None else 2
         created_utc = _safe_float(hit.get("created_at_i"), 0.0)
@@ -1400,14 +1700,13 @@ async def _fetch_hackernews_source(
                 "community": "HackerNews",
                 "title": story_title or "Hacker News Discussion",
                 "text": text,
+                "display_text": comment_text,
                 "author": str(hit.get("author") or "").strip(),
                 "score": score,
                 "created_utc": created_utc,
                 "permalink": permalink,
                 "reply_agreement": "none",
-                "is_alternative_thread": _is_alternative_text(
-                    f"{story_title} {comment_text}"
-                ),
+                "is_alternative_thread": _is_alternative_text(f"{story_title} {comment_text}"),
             }
         )
     return normalized
@@ -1426,7 +1725,7 @@ async def _fetch_stackexchange_site(
                 "sort": "votes",
                 "q": clean_product,
                 "site": site,
-                "pagesize": 8,
+                "pagesize": 6,
                 "filter": "withbody",
             },
             timeout=REQUEST_TIMEOUT_SECONDS,
@@ -1455,6 +1754,7 @@ async def _fetch_stackexchange_site(
                 "community": f"{site}.stackexchange",
                 "title": q_title,
                 "text": text,
+                "display_text": text,
                 "author": str(owner.get("display_name") or "").strip(),
                 "author_karma": _safe_int(owner.get("reputation"), 0) or None,
                 "score": _safe_int(item.get("score"), 0),
@@ -1478,455 +1778,127 @@ async def _fetch_stackexchange_source(
         *[_fetch_stackexchange_site(client, clean_product, site) for site in sites],
         return_exceptions=True,
     )
-    combined: list[dict[str, Any]] = []
-    for res in results:
-        if isinstance(res, list):
-            combined.extend(res)
-    return combined
+    return [item for res in results if isinstance(res, list) for item in res]
 
 
 # =========================================================================
-# Source 4: Hybrid Search (Exa + Serper + ddgs) for Forums & Cross-Store
+# Competitor / Similar Product Mining from Retrieved Discussions
 # =========================================================================
-_VAGUE_MATERIAL_RE = re.compile(
-    r"\b(?:metal(?:lic)?[- ]?(?:look|like|style|finish)|"
-    r"alumin(?:i)?um[- ]?(?:look|like|style|finish)|"
-    r"glass[- ]?(?:look|like|style|finish)|"
-    r"leather[- ]?(?:look|like|style|finish)|"
-    r"faux\s+(?:metal|leather|glass)|inspired\s+finish)\b",
-    re.IGNORECASE,
+_VS_SPLIT_RE = re.compile(
+    r"\b([A-Z][A-Za-z0-9]*(?:\s+[A-Za-z0-9][A-Za-z0-9+-]*){1,4})\s+"
+    r"(?:vs\.?|versus)\s+"
+    r"([A-Z][A-Za-z0-9]*(?:\s+[A-Za-z0-9][A-Za-z0-9+-]*){1,4})\b"
 )
 
-_EXPLICIT_SPEC_CLAIM_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bmetal\s+back\b", re.IGNORECASE), "metal back"),
-    (re.compile(r"\balumin(?:i)?um\s+back\b", re.IGNORECASE), "aluminum back"),
-    (re.compile(r"\balumin(?:i)?um\s+frame\b", re.IGNORECASE), "aluminum frame"),
-    (re.compile(r"\bmetal\s+frame\b", re.IGNORECASE), "metal frame"),
-    (re.compile(r"\bmetal\s+(?:body|unibody)\b", re.IGNORECASE), "metal body"),
-    (re.compile(r"\btitanium\s+(?:frame|body)\b", re.IGNORECASE), "titanium frame"),
-    (re.compile(r"\bstainless\s+steel\s+frame\b", re.IGNORECASE), "stainless steel frame"),
-    (re.compile(r"\bglass\s+back\b", re.IGNORECASE), "glass back"),
-    (re.compile(r"\bgorilla\s+glass(?:\s+\w+)?\b", re.IGNORECASE), "Gorilla Glass"),
-    (re.compile(r"\bceramic\s+back\b", re.IGNORECASE), "ceramic back"),
-    (re.compile(r"\bsapphire\s+glass\b", re.IGNORECASE), "sapphire glass"),
-    (re.compile(r"\bip68\b", re.IGNORECASE), "IP68"),
-    (re.compile(r"\bip67\b", re.IGNORECASE), "IP67"),
-    (re.compile(r"\b(?:true\s+)?optical\s+zoom\b", re.IGNORECASE), "optical zoom"),
-    (re.compile(r"\bwireless\s+charging\b", re.IGNORECASE), "wireless charging"),
-    (re.compile(r"\bltpo\s+amoled\b", re.IGNORECASE), "LTPO AMOLED"),
+_REC_MODEL_RE = re.compile(
+    r"\b(?:switched\s+to|went\s+(?:with|for)|go\s+(?:with|for)|get|buy|"
+    r"try|prefer|recommend|alternative\s+(?:is|like))\s+(?:the\s+)?"
+    r"([A-Z][A-Za-z0-9]+(?:\s+[A-Z0-9][A-Za-z0-9+-]*){1,3})\b"
 )
 
-
-def extract_explicit_spec_claims(
-    title: str, bullets: list[str] | None = None
-) -> list[str]:
-    segments = [title or ""] + list(bullets or [])
-    claims: list[str] = []
-    seen: set[str] = set()
-    for segment in segments:
-        if not segment:
-            continue
-        sanitized = _VAGUE_MATERIAL_RE.sub(" ", segment)
-        for pattern, canonical_label in _EXPLICIT_SPEC_CLAIM_PATTERNS:
-            if pattern.search(sanitized):
-                key = canonical_label.lower()
-                if key not in seen:
-                    seen.add(key)
-                    claims.append(canonical_label)
-    return claims
-
-
-_ACTIVE_INGREDIENT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bsalicylic\s+acid\b", re.IGNORECASE), "salicylic acid"),
-    (re.compile(r"\bretinol\b", re.IGNORECASE), "retinol"),
-    (re.compile(r"\bniacinamide\b", re.IGNORECASE), "niacinamide"),
-    (re.compile(r"\bsulfates?\b|\bsls\b", re.IGNORECASE), "sulfate"),
-    (re.compile(r"\bparabens?\b", re.IGNORECASE), "paraben"),
-    (re.compile(r"\bhyaluronic\s+acid\b", re.IGNORECASE), "hyaluronic acid"),
-    (re.compile(r"\bglycolic\s+acid\b", re.IGNORECASE), "glycolic acid"),
-    (re.compile(r"\bbenzoyl\s+peroxide\b", re.IGNORECASE), "benzoyl peroxide"),
-    (re.compile(r"\bvitamin\s+c\b|\bascorbic\s+acid\b", re.IGNORECASE), "vitamin c"),
-    (re.compile(r"\bazelaic\s+acid\b", re.IGNORECASE), "azelaic acid"),
-    (re.compile(r"\bminoxidil\b", re.IGNORECASE), "minoxidil"),
-    (re.compile(r"\bcreatine\b", re.IGNORECASE), "creatine"),
-    (re.compile(r"\bwhey\s+protein\b", re.IGNORECASE), "whey protein"),
-)
-
-
-def extract_active_ingredients(
-    title: str, bullets: list[str] | None = None
-) -> list[str]:
-    combined = f"{title or ''} {' '.join(bullets or [])}"
-    found: list[str] = []
-    seen: set[str] = set()
-    for pattern, label in _ACTIVE_INGREDIENT_PATTERNS:
-        if pattern.search(combined) and label not in seen:
-            seen.add(label)
-            found.append(label)
-    return found
-
-
-def _normalize_exa_results(
-    results: list[Any],
-    *,
-    is_official_spec: bool = False,
-    is_alternative_thread: bool = False,
-) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    default_ts = time.time()
-
-    for item in results:
-        if isinstance(item, dict):
-            url = str(item.get("url") or "").strip()
-            title = str(item.get("title") or "").strip()
-            highlights = item.get("highlights") or []
-            raw_text = str(item.get("text") or "").strip()
-            published = item.get("publishedDate") or item.get("published_date")
-        else:
-            url = str(getattr(item, "url", "") or "").strip()
-            title = str(getattr(item, "title", "") or "").strip()
-            highlights = getattr(item, "highlights", None) or []
-            raw_text = str(getattr(item, "text", "") or "").strip()
-            published = getattr(item, "published_date", None) or getattr(
-                item, "publishedDate", None
-            )
-
-        if not url.startswith("http"):
-            continue
-        if "reddit.com" in url.lower() and not is_valid_reddit_url(url):
-            continue
-
-        if isinstance(highlights, list) and highlights:
-            snippet = " ".join(str(h).strip() for h in highlights if str(h).strip())
-        else:
-            snippet = raw_text
-
-        text = f"{title}: {snippet}".strip(": ").strip() if title and snippet else (title or snippet)
-        if not text:
-            continue
-
-        domain = _extract_host(url) or "web"
-        created_utc = _parse_iso_timestamp(published) or default_ts
-        normalized.append(
-            {
-                "source": "reddit" if "reddit.com" in domain else "exa",
-                "community": domain,
-                "title": title or domain,
-                "text": text,
-                "score": 12 if is_official_spec else 8,
-                "created_utc": created_utc,
-                "permalink": url,
-                "reply_agreement": "none",
-                "is_alternative_thread": is_alternative_thread or _is_alternative_text(text),
-                "is_official_spec": is_official_spec,
-            }
-        )
-    return normalized
-
-
-async def _exa_lite_search(
-    client: httpx.AsyncClient,
-    query: str,
-    num_results: int = 6,
-    max_characters: int = 550,
-    *,
-    is_official_spec: bool = False,
-    is_alternative_thread: bool = False,
-) -> list[dict[str, Any]]:
-    api_key = os.getenv("EXA_API_KEY", "").strip()
-    if not api_key or not query.strip():
-        return []
-
-    if AsyncExa is not None:
-        try:
-            exa = AsyncExa(api_key=api_key)
-            if hasattr(exa, "search_and_contents"):
-                coro = exa.search_and_contents(
-                    query,
-                    type="auto",
-                    highlights={"max_characters": max_characters},
-                    num_results=num_results,
-                )
-            else:
-                coro = exa.search(
-                    query,
-                    type="auto",
-                    num_results=num_results,
-                    contents={"highlights": {"max_characters": max_characters}},
-                )
-            resp = await asyncio.wait_for(coro, timeout=REQUEST_TIMEOUT_SECONDS)
-            raw_results = getattr(resp, "results", None) or []
-            return _normalize_exa_results(
-                list(raw_results),
-                is_official_spec=is_official_spec,
-                is_alternative_thread=is_alternative_thread,
-            )
-        except Exception as exc:
-            logger.warning("AsyncExa search failed for '%s': %s", query, exc)
-            return []
-
-    try:
-        resp = await client.post(
-            EXA_SEARCH_URL,
-            headers={"x-api-key": api_key, "Content-Type": "application/json"},
-            json={
-                "query": query,
-                "type": "auto",
-                "numResults": num_results,
-                "contents": {"highlights": {"maxCharacters": max_characters}},
-            },
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        if resp.status_code != 200:
-            return []
-        payload = resp.json()
-        raw_results = payload.get("results", []) if isinstance(payload, dict) else []
-        return _normalize_exa_results(
-            raw_results,
-            is_official_spec=is_official_spec,
-            is_alternative_thread=is_alternative_thread,
-        )
-    except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
-        return []
-
-
-async def _serper_search(
-    client: httpx.AsyncClient,
-    query: str,
-    num_results: int = 8,
-) -> list[dict[str, Any]]:
-    """Optional Google Search rich-snippet lookup via Serper when SERPER_API_KEY is set."""
-    api_key = os.getenv("SERPER_API_KEY", "").strip()
-    if not api_key or not query.strip():
-        return []
-    try:
-        resp = await client.post(
-            SERPER_SEARCH_URL,
-            headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
-            json={"q": query.strip(), "num": num_results, "gl": "in"},
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        if resp.status_code != 200:
-            return []
-        payload = resp.json()
-        organic = payload.get("organic", []) if isinstance(payload, dict) else []
-        rows: list[dict[str, Any]] = []
-        for item in organic:
-            if not isinstance(item, dict):
-                continue
-            rows.append(
-                {
-                    "href": str(item.get("link") or "").strip(),
-                    "title": str(item.get("title") or "").strip(),
-                    "body": str(item.get("snippet") or "").strip(),
-                    "rating": item.get("rating"),
-                    "ratingCount": item.get("ratingCount"),
-                    "price": item.get("priceRange") or item.get("price"),
-                }
-            )
-        return rows
-    except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
-        return []
-
-
-_SEARCH_LOCK: asyncio.Lock | None = None
-_LAST_YAHOO_TS: float = 0.0
-_YAHOO_MIN_GAP_SECONDS = 0.65
-
-
-def _get_search_lock() -> asyncio.Lock:
-    global _SEARCH_LOCK
-    if _SEARCH_LOCK is None:
-        _SEARCH_LOCK = asyncio.Lock()
-    return _SEARCH_LOCK
-
-
-async def _ddgs_search_safe(
-    query: str,
-    max_results: int = 6,
-    backends: tuple[str, ...] = ("yahoo",),
-) -> list[dict[str, Any]]:
-    """Run a reliable, rate-limit-safe Yahoo search with 6s timeout (avoids 3s false timeouts & dead auto backends)."""
-    global _LAST_YAHOO_TS
-    if not query.strip():
-        return []
-
-    def _run_one(backend_name: str, timeout_s: int) -> list[dict[str, Any]]:
-        try:
-            from ddgs import DDGS  # type: ignore[import-not-found]
-        except ImportError:
-            try:
-                from duckduckgo_search import DDGS  # type: ignore[import-not-found]
-            except ImportError:
-                return []
-
-        out: list[dict[str, Any]] = []
-        with DDGS(timeout=timeout_s) as ddgs:
-            for row in ddgs.text(query, max_results=max_results, backend=backend_name):
-                if isinstance(row, dict):
-                    out.append(row)
-        return out
-
-    for backend_name in backends:
-        if backend_name == "yahoo":
-            for attempt in range(2):
-                async with _get_search_lock():
-                    gap = time.time() - _LAST_YAHOO_TS
-                    if gap < _YAHOO_MIN_GAP_SECONDS:
-                        await asyncio.sleep(_YAHOO_MIN_GAP_SECONDS - gap)
-                    _LAST_YAHOO_TS = time.time()
-                    try:
-                        rows = await asyncio.wait_for(
-                            asyncio.to_thread(_run_one, "yahoo", 6),
-                            timeout=DDGS_TIMEOUT_SECONDS,
-                        )
-                        if rows:
-                            return rows
-                    except Exception as exc:
-                        logger.debug(
-                            "yahoo search attempt %d failed for '%s': %s",
-                            attempt + 1,
-                            query[:50],
-                            exc,
-                        )
-                if attempt == 0:
-                    await asyncio.sleep(0.65)
-        else:
-            try:
-                rows = await asyncio.wait_for(
-                    asyncio.to_thread(_run_one, backend_name, 5),
-                    timeout=DDGS_TIMEOUT_SECONDS,
-                )
-                if rows:
-                    return rows
-            except Exception as exc:
-                logger.debug(
-                    "ddgs backend=%s failed for '%s': %s",
-                    backend_name,
-                    query[:50],
-                    exc,
-                )
-    return []
-
-
-async def _fetch_web_forums_ddgs(
-    client: httpx.AsyncClient,
-    clean_product: str,
-) -> list[dict[str, Any]]:
-    """Fetch independent review/forum discussions (Head-Fi, RTINGS, Notebookcheck, GSMArena, TechEnclave, OwnersReview, etc.)."""
-    short_q = " ".join(clean_product.split()[:4])
-    forum_query = f"{short_q} long term review pros cons problems forum"
-    rows = await _serper_search(client, forum_query, num_results=6)
-    if not rows:
-        rows = await _ddgs_search_safe(
-            forum_query, max_results=6, backends=("yandex", "yahoo")
-        )
-
-    skip_domains = {
-        "amazon.in", "amazon.com", "flipkart.com", "croma.com", "myntra.com",
-        "nykaa.com", "reliancedigital.in", "tatacliq.com", "vijaysales.com",
-        "bestbuy.com", "walmart.com", "target.com", "youtube.com",
-    }
-    normalized: list[dict[str, Any]] = []
-    now_ts = time.time()
-    for row in rows:
-        url = str(row.get("href") or row.get("url") or "").strip()
-        if not url.startswith("http"):
-            continue
-        url = re.sub(
-            r"^https?://(?:www\.|old\.|np\.|m\.)?reddit(?:media)?\.com",
-            "https://www.reddit.com",
-            url,
-            flags=re.IGNORECASE,
-        )
-        domain = _extract_host(url)
-        if any(domain == d or domain.endswith(f".{d}") for d in skip_domains):
-            continue
-        if "reddit.com" in domain:
-            if not is_valid_reddit_url(url):
-                continue
-            src = "reddit"
-            sub_match = re.search(r"/r/([A-Za-z0-9_]+)/", url)
-            community = sub_match.group(1) if sub_match else "reddit"
-        else:
-            src = "exa"
-            community = domain or "forum"
-
-        row_title = re.sub(r"\s+", " ", str(row.get("title") or "").strip())
-        row_body = re.sub(r"\s+", " ", str(row.get("body") or "").strip())
-        text = (
-            f"{row_title}: {row_body}".strip(": ")
-            if row_title and row_body
-            else (row_title or row_body)
-        )
-        if len(text) < 35:
-            continue
-        normalized.append(
-            {
-                "source": src,
-                "community": community,
-                "title": row_title or community,
-                "text": text,
-                "display_text": text,
-                "score": 8,
-                "created_utc": now_ts,
-                "permalink": url,
-                "reply_agreement": "none",
-                "is_alternative_thread": _is_alternative_text(text),
-            }
-        )
-    return normalized
-
-
-_CONFLICTING_SPEC_SIGNALS: dict[str, tuple[str, ...]] = {
-    "metal": ("plastic", "polycarbonate", "not metal", "actually plastic", "fake metal"),
-    "aluminum": ("plastic", "polycarbonate", "not aluminum", "not aluminium", "plastic frame"),
-    "titanium": ("plastic", "aluminum", "not titanium", "coating only"),
-    "glass": ("plastic", "polycarbonate", "glasstic", "not glass"),
-    "optical zoom": ("digital zoom", "digital crop", "no optical zoom", "not optical", "fake zoom"),
-    "ip68": ("not waterproof", "no ip68", "only ip64", "only ip54", "splash only"),
-    "ip67": ("not waterproof", "no ip67", "only ip54", "splash only"),
-    "wireless charging": ("no wireless charging", "lacks wireless charging", "doesn't support wireless"),
+_NOISE_ALT_WORDS = {
+    "review", "reviews", "reddit", "quora", "amazon", "flipkart", "price", "india",
+    "comparison", "which", "should", "worth", "buying", "better", "best", "problem",
+    "problems", "issues", "specs", "specification", "camera", "battery", "gaming",
+    "test", "update", "after", "months", "years", "honest", "opinion", "opinions",
+    "question", "help", "advice", "anyone", "thread", "post", "discussion", "instead",
+    "because", "since", "over", "under", "much", "very", "really", "actually",
 }
 
 
-def _has_conflicting_spec_evidence(
-    claim_phrase: str,
+def _clean_mined_candidate(raw: str) -> str:
+    tokens = re.sub(r"[^A-Za-z0-9+\-\s]", " ", raw or "").split()
+    cleaned: list[str] = []
+    for tok in tokens:
+        if tok.lower() in _NOISE_ALT_WORDS:
+            break
+        cleaned.append(tok)
+        if len(cleaned) >= 4:
+            break
+    candidate = " ".join(cleaned).strip()
+    if len(candidate) < 4 or len(candidate.split()) < 2:
+        return ""
+    first_low = candidate.lower().split()[0]
+    if first_low in {
+        "the", "this", "that", "your", "my", "our", "its", "any", "for", "with",
+        "and", "but", "just", "only", "new", "old", "same", "other", "another",
+    }:
+        return ""
+    return candidate
+
+
+def extract_alternative_candidates(
     evidence_items: list[dict[str, Any]],
-) -> bool:
-    if not evidence_items:
-        return False
-    claim_lower = claim_phrase.lower()
-    contradiction_terms: list[str] = []
-    for key, terms in _CONFLICTING_SPEC_SIGNALS.items():
-        if key in claim_lower:
-            contradiction_terms.extend(terms)
-    if not contradiction_terms:
-        contradiction_terms = ["false", "misleading", "not true", "actually"]
+    clean_product: str,
+    core_tokens: list[str],
+    variant_tokens: list[str],
+) -> list[dict[str, Any]]:
+    """Mine real competitor Brand + Model names from 'A vs B' and recommendation comments."""
+    target_toks = set(t.lower() for t in (core_tokens + variant_tokens) if t)
+    found: dict[str, dict[str, Any]] = {}
+
+    def _record(comp: str, url: str, community: str, context: str) -> None:
+        comp_toks = set(re.findall(r"[a-z0-9]{2,}", comp.lower()))
+        if not comp_toks or comp_toks.issubset(target_toks):
+            return
+        if compute_product_match(comp, core_tokens, variant_tokens) >= 0.55:
+            return
+        key = comp.lower()
+        if key not in found:
+            found[key] = {
+                "product_name": comp,
+                "mention_count": 1,
+                "source_url": url,
+                "community": community,
+                "context": context[:140],
+            }
+        else:
+            found[key]["mention_count"] += 1
+
     for item in evidence_items:
-        text_lower = str(item.get("text") or "").lower()
-        if any(term in text_lower for term in contradiction_terms):
-            return True
-    return False
+        title = str(item.get("title") or "")
+        text = str(item.get("display_text") or item.get("text") or "")
+        url = str(item.get("permalink") or "")
+        community = str(item.get("community") or item.get("source") or "Discussion")
+        sample = f"{title}. {text[:320]}"
+
+        for m in _VS_SPLIT_RE.finditer(sample):
+            left = _clean_mined_candidate(m.group(1))
+            right = _clean_mined_candidate(m.group(2))
+            if not left or not right:
+                continue
+            left_match = compute_product_match(left, core_tokens, variant_tokens)
+            right_match = compute_product_match(right, core_tokens, variant_tokens)
+            if left_match >= 0.5 and right_match < 0.5:
+                _record(right, url, community, title or text)
+            elif right_match >= 0.5 and left_match < 0.5:
+                _record(left, url, community, title or text)
+
+        for m in _REC_MODEL_RE.finditer(sample):
+            comp = _clean_mined_candidate(m.group(1))
+            if comp:
+                _record(comp, url, community, text or title)
+
+    ranked = sorted(
+        found.values(),
+        key=lambda x: (x["mention_count"], len(x["product_name"])),
+        reverse=True,
+    )
+    return ranked[:6]
 
 
+# =========================================================================
+# Unified Multi-Forum Evidence Orchestrator
+# =========================================================================
 async def fetch_multi_forum_evidence(
     title: str,
     bullets: list[str] | None = None,
-    user_priority: str = "Best Value",
-    user_priorities: list[str] | None = None,
     product_category: str = "general_goods",
-    specific_query: str = "",
-) -> tuple[list[dict[str, Any]], list[str], list[str], list[str]]:
-    """Fetch normalized evidence from Arctic Shift Reddit, HN, StackExchange, & Web Forums."""
+) -> tuple[list[dict[str, Any]], list[str], list[str], list[dict[str, Any]]]:
+    """Fetch normalized evidence from Reddit/Arctic Shift, Quora, Forums, HN & StackExchange."""
     clean_product, core_tokens, variant_tokens = extract_product_tokens(title)
-    explicit_claims = extract_explicit_spec_claims(title, bullets)
     if not clean_product:
-        return [], core_tokens, variant_tokens, explicit_claims
-
-    priorities = [p.strip() for p in (user_priorities or []) if p and p.strip()]
-    if not priorities and user_priority and user_priority.strip():
-        priorities = [user_priority.strip()]
+        return [], core_tokens, variant_tokens, []
 
     headers = {"User-Agent": USER_AGENT}
     timeout = httpx.Timeout(REQUEST_TIMEOUT_SECONDS)
@@ -1942,6 +1914,12 @@ async def fetch_multi_forum_evidence(
                 variant_tokens,
                 product_category=product_category,
             ),
+            _fetch_quora_and_forums_source(
+                client,
+                clean_product,
+                core_tokens,
+                variant_tokens,
+            ),
             _fetch_hackernews_source(client, clean_product),
         ]
 
@@ -1952,35 +1930,9 @@ async def fetch_multi_forum_evidence(
             "camera_tv",
             "home_appliance",
             "cooling_appliance",
-            "complex_tech",
         }:
             tasks.append(
                 _fetch_stackexchange_source(client, title, bullets, clean_product)
-            )
-
-        # Auto-activate Exa when EXA_API_KEY is configured (no extra ddgs overhead)
-        if os.getenv("EXA_API_KEY", "").strip():
-            prio_terms = " ".join(priorities[:2]).strip()
-            if product_category in {"beauty_personal_care", "sensitive_beauty"}:
-                detected_ing = extract_active_ingredients(title, bullets)
-                focus = (specific_query or "").strip() or (
-                    detected_ing[0] if detected_ing else "side effects"
-                )
-                exa_query = f"{clean_product} {focus} genuine owner review"
-            else:
-                exa_query = (
-                    f"{clean_product} owner review problems {prio_terms} OR alternative"
-                    if prio_terms
-                    else f"{clean_product} owner review problems OR alternative"
-                )
-            tasks.append(
-                _exa_lite_search(
-                    client,
-                    exa_query,
-                    num_results=5,
-                    max_characters=380,
-                    is_alternative_thread=True,
-                )
             )
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -1993,11 +1945,14 @@ async def fetch_multi_forum_evidence(
             if isinstance(res, list):
                 unified.extend(res)
 
-    return unified, core_tokens, variant_tokens, explicit_claims
+    alternative_hints = extract_alternative_candidates(
+        unified, clean_product, core_tokens, variant_tokens
+    )
+    return unified, core_tokens, variant_tokens, alternative_hints
 
 
 # =========================================================================
-# Hybrid Cross-Store Ratings, Prices & Reviews (Diverse Parallel Queries)
+# Cross-Store Ratings, Prices & Reviews (DDGS + Public JSON-LD)
 # =========================================================================
 _TRUSTED_STORES_GENERAL: dict[str, str] = {
     "amazon.in": "Amazon.in",
@@ -2094,6 +2049,16 @@ def _is_non_product_store_url(url: str) -> bool:
     return bool(_NON_PRODUCT_STORE_PATH_RE.search(url or ""))
 
 
+def _has_star_variant_conflict(product_text: str, candidate_text: str) -> bool:
+    target_stars = set(_STAR_RATING_VARIANT_RE.findall(product_text or ""))
+    if not target_stars:
+        return False
+    cand_stars = set(_STAR_RATING_VARIANT_RE.findall(candidate_text or ""))
+    if not cand_stars:
+        return False
+    return not bool(target_stars & cand_stars)
+
+
 def _has_model_prefix_conflict(
     candidate_text: str,
     variant_tokens: list[str],
@@ -2104,14 +2069,11 @@ def _has_model_prefix_conflict(
         vl = v.strip().lower()
         if "-" not in vl:
             continue
-        parts = vl.split("-", 1)
-        prefix, rest = parts[0], parts[1]
+        prefix, rest = vl.split("-", 1)
         if len(prefix) < 2 or len(rest) < 3 or not any(ch.isdigit() for ch in rest):
             continue
-        # If candidate explicitly mentions the exact variant, no conflict
         if vl in lower or vl.replace("-", "") in lower:
             continue
-        # If candidate mentions a DIFFERENT prefix + same model suffix (e.g., wf-1000xm5 vs wh-1000xm5)
         alt_pat = re.compile(rf"\b([a-z]{{2,4}})[-\s]?{re.escape(rest)}\b", re.IGNORECASE)
         for m in alt_pat.finditer(lower):
             if m.group(1).lower() != prefix:
@@ -2198,9 +2160,8 @@ async def _try_fetch_jsonld_rating(
     core_tokens: list[str] | None = None,
     variant_tokens: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Read standard HTTP 200 Product JSON-LD ratings, price & customer reviews from public store pages."""
+    """Read standard HTTP 200 Product JSON-LD ratings, price & customer reviews."""
     host = _extract_host(url)
-    # Amazon returns a minimal stub without JSON-LD; skip search/category URLs too
     if "amazon." in host or _is_non_product_store_url(url):
         return {}
     try:
@@ -2215,7 +2176,6 @@ async def _try_fetch_jsonld_rating(
         )
         result: dict[str, Any] = {}
         extracted_reviews: list[dict[str, Any]] = []
-        matched_name = ""
         for raw_block in blocks[:12]:
             try:
                 data = json.loads(raw_block.strip())
@@ -2232,8 +2192,7 @@ async def _try_fetch_jsonld_rating(
                     nodes.extend(n for n in node["@graph"] if isinstance(n, dict))
                 if isinstance(node.get("mainEntity"), dict):
                     nodes.append(node["mainEntity"])
-                ntype = str(node.get("@type") or "").lower()
-                if "product" not in ntype:
+                if "product" not in str(node.get("@type") or "").lower():
                     continue
 
                 node_name = str(node.get("name") or "").strip()
@@ -2242,13 +2201,10 @@ async def _try_fetch_jsonld_rating(
                         continue
                     if compute_product_match(node_name, core_tokens or [], variant_tokens or []) < 0.35:
                         continue
-                if node_name and not matched_name:
-                    matched_name = node_name
                 if isinstance(node.get("description"), str) and node["description"].strip() and "description" not in result:
                     result["description"] = re.sub(r"\s+", " ", node["description"].strip())[:600]
 
                 agg = node.get("aggregateRating")
-                offers = node.get("offers")
                 if isinstance(agg, dict):
                     rv = _safe_float(agg.get("ratingValue"), 0.0)
                     rc = _safe_int(agg.get("ratingCount") or agg.get("reviewCount"), 0)
@@ -2256,6 +2212,8 @@ async def _try_fetch_jsonld_rating(
                         result["rating"] = round(rv, 1)
                     if rc > 0 and "review_count" not in result:
                         result["review_count"] = rc
+
+                offers = node.get("offers")
                 if isinstance(offers, list) and offers:
                     offers = offers[0]
                 if isinstance(offers, dict):
@@ -2276,7 +2234,6 @@ async def _try_fetch_jsonld_rating(
                     if isinstance(seller_obj, dict) and seller_obj.get("name") and "seller_name" not in result:
                         result["seller_name"] = str(seller_obj["name"]).strip()[:80]
 
-                # Also extract real customer reviews embedded in public Product JSON-LD!
                 raw_revs = node.get("review")
                 rev_list = (
                     raw_revs
@@ -2315,7 +2272,6 @@ async def _try_fetch_jsonld_rating(
         if extracted_reviews:
             result["reviews"] = extracted_reviews
 
-        # Fallback: inline JSON aggregateRating or microdata on SSR pages (e.g., Croma)
         if "rating" not in result:
             m_agg = _JSONLD_AGG_FALLBACK_RE.search(body)
             if m_agg:
@@ -2346,17 +2302,14 @@ async def _try_fetch_jsonld_rating(
 
 
 async def fetch_page_jsonld_backfill(url: str) -> dict[str, Any]:
-    """Backfill missing on-page price/rating/return policy/reviews from public SSR JSON-LD (for SPAs like Flipkart)."""
+    """Backfill missing on-page price/rating/return policy/reviews from public SSR JSON-LD."""
     clean_url = (url or "").strip()
     if not clean_url.startswith("http"):
         return {}
-    host = _extract_host(clean_url)
-    if "amazon." in host:
+    if "amazon." in _extract_host(clean_url):
         return {}
     try:
-        async with httpx.AsyncClient(
-            headers={"User-Agent": USER_AGENT}, timeout=4.0
-        ) as client:
+        async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, timeout=4.0) as client:
             return await _try_fetch_jsonld_rating(client, clean_url)
     except Exception:
         return {}
@@ -2369,13 +2322,13 @@ async def fetch_cross_store_bundle(
     core_tokens: list[str] | None = None,
     variant_tokens: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Multi-layer cross-store fetcher (search snippets + parallel public JSON-LD ratings & reviews)."""
+    """Cross-store rating, price & review fetcher (DDGS snippets + parallel JSON-LD)."""
     product = (clean_product or "").strip()
     if not product:
         return [], []
 
     norm_current = _extract_host(current_url)
-    if product_category in {"beauty_personal_care", "sensitive_beauty"}:
+    if product_category == "beauty_personal_care":
         allowed_map = _TRUSTED_STORES_BEAUTY
         price_q = f"{product} nykaa flipkart tatacliq price rating"
         review_q = (
@@ -2418,37 +2371,22 @@ async def fetch_cross_store_bundle(
     async with httpx.AsyncClient(
         headers={"User-Agent": USER_AGENT}, timeout=REQUEST_TIMEOUT_SECONDS
     ) as client:
-        use_serper = bool(os.getenv("SERPER_API_KEY", "").strip())
-        if use_serper:
-            batches = await asyncio.gather(
-                _serper_search(client, price_q, num_results=8),
-                _serper_search(client, review_q, num_results=6),
-                return_exceptions=True,
+        rows = await _ddgs_search_safe(
+            price_q, max_results=10, backends=("yahoo", "duckduckgo", "bing")
+        )
+        matched_hosts = {_extract_host(str(r.get("href") or r.get("url") or "")) for r in rows}
+        other_matched = sum(
+            1
+            for h in matched_hosts
+            if _match_trusted_store(h, allowed_map)
+            and not (norm_current and (h == norm_current or h.endswith(f".{norm_current}")))
+        )
+        if other_matched < 2:
+            extra_rows = await _ddgs_search_safe(
+                review_q, max_results=8, backends=("yahoo", "duckduckgo", "bing")
             )
-            rows = [
-                r
-                for b in batches
-                if isinstance(b, list)
-                for r in b
-                if isinstance(r, dict)
-            ]
-        else:
-            # Reliable Yahoo search (6s timeout, avoids dead auto backends)
-            rows = await _ddgs_search_safe(price_q, max_results=10, backends=("yahoo",))
-            matched_hosts = {_extract_host(str(r.get("href") or r.get("url") or "")) for r in rows}
-            other_matched = sum(
-                1
-                for h in matched_hosts
-                if _match_trusted_store(h, allowed_map)
-                and not (norm_current and (h == norm_current or h.endswith(f".{norm_current}")))
-            )
-            if other_matched < 2:
-                extra_rows = await _ddgs_search_safe(
-                    review_q, max_results=8, backends=("yahoo",)
-                )
-                rows = list(rows) + list(extra_rows)
+            rows = list(rows) + list(extra_rows)
 
-        # Group & merge best product candidates per store (preferring real product URLs)
         offers_by_store: dict[str, dict[str, Any]] = {}
         alt_urls_by_store: dict[str, list[str]] = {}
         reviews: list[dict[str, Any]] = []
@@ -2467,7 +2405,7 @@ async def fetch_cross_store_bundle(
 
             row_title = re.sub(r"\s+", " ", str(row.get("title") or "").strip())
             row_body = re.sub(r"\s+", " ", str(row.get("body") or "").strip())
-            combined = f"{row_title} {row_body} {row.get('price') or ''}".strip()
+            combined = f"{row_title} {row_body}".strip()
 
             if _has_star_variant_conflict(product, combined):
                 continue
@@ -2479,9 +2417,7 @@ async def fetch_cross_store_bundle(
 
             is_non_product = _is_non_product_store_url(url)
             price_val, price_display = _extract_price(combined)
-            rating_val, review_cnt = _extract_rating_and_count(
-                combined, row.get("rating"), row.get("ratingCount")
-            )
+            rating_val, review_cnt = _extract_rating_and_count(combined)
             if is_non_product and rating_val is not None:
                 if compute_product_match(row_body, eff_core, eff_variants) < 0.65:
                     rating_val, review_cnt = None, None
@@ -2534,7 +2470,7 @@ async def fetch_cross_store_bundle(
                         }
                     )
 
-        # Layer 2: Parallel public JSON-LD / microdata ratings, prices AND real customer reviews!
+        # Layer 2: Parallel public JSON-LD / microdata ratings, prices & buyer reviews
         enrich_targets: list[tuple[str, str]] = []
         for s_name, offer in offers_by_store.items():
             cand_urls = alt_urls_by_store.get(s_name) or (
@@ -2569,7 +2505,6 @@ async def fetch_cross_store_bundle(
                 if not offer.get("price_display") and jld.get("price_display"):
                     offer["price_inr"] = jld.get("price_inr")
                     offer["price_display"] = jld["price_display"]
-                # Prioritize real buyer reviews extracted from JSON-LD over generic search snippets
                 for rv in jld.get("reviews") or []:
                     body_txt = str(rv.get("body") or "").strip()
                     if not body_txt:
@@ -2601,188 +2536,3 @@ async def fetch_cross_store_bundle(
             offers.append(offer)
 
     return offers, reviews
-
-
-async def fetch_trusted_store_prices(
-    clean_product: str,
-    product_category: str = "general_goods",
-    current_host: str = "",
-) -> list[dict[str, Any]]:
-    offers, _ = await fetch_cross_store_bundle(
-        clean_product,
-        product_category=product_category,
-        current_url=f"https://{current_host}" if current_host else "",
-    )
-    return offers
-
-
-def _has_star_variant_conflict(product_text: str, candidate_text: str) -> bool:
-    target_stars = set(_STAR_RATING_VARIANT_RE.findall(product_text or ""))
-    if not target_stars:
-        return False
-    cand_stars = set(_STAR_RATING_VARIANT_RE.findall(candidate_text or ""))
-    if not cand_stars:
-        return False
-    return not bool(target_stars & cand_stars)
-
-
-async def fetch_counterpart_store_reviews(
-    clean_product: str,
-    model_tokens: list[str],
-    current_url: str = "",
-    core_tokens: list[str] | None = None,
-) -> list[dict[str, Any]]:
-    """Fetch exact-model buyer reviews from counterpart stores (Amazon <-> Flipkart + Croma/Myntra/Nykaa)."""
-    product = (clean_product or "").strip()
-    if not product:
-        return []
-
-    url_lower = (current_url or "").lower()
-    if "amazon.in" in url_lower or "amazon.com" in url_lower:
-        queries = [
-            f'site:flipkart.com "{product}" review OR rating OR "certified buyer"',
-            f'(site:croma.com OR site:reliancedigital.in OR site:nykaa.com OR site:myntra.com) "{product}" review OR rating',
-        ]
-        allowed_hosts = {
-            "flipkart.com",
-            "croma.com",
-            "reliancedigital.in",
-            "nykaa.com",
-            "myntra.com",
-        }
-    elif "flipkart.com" in url_lower:
-        queries = [
-            f'site:amazon.in "{product}" "verified purchase" OR "customer review" OR rating',
-            f'(site:croma.com OR site:reliancedigital.in OR site:nykaa.com OR site:myntra.com) "{product}" review OR rating',
-        ]
-        allowed_hosts = {
-            "amazon.in",
-            "amazon.com",
-            "croma.com",
-            "reliancedigital.in",
-            "nykaa.com",
-            "myntra.com",
-        }
-    else:
-        queries = [
-            f'site:amazon.in "{product}" review OR rating OR "verified purchase"',
-            f'site:flipkart.com "{product}" review OR rating OR "certified buyer"',
-        ]
-        allowed_hosts = {"amazon.in", "amazon.com", "flipkart.com"}
-
-    if core_tokens is None:
-        _, derived_core, derived_variants = extract_product_tokens(product)
-        eff_core = derived_core
-        eff_variants = [t.lower() for t in (model_tokens or []) if t] or derived_variants
-    else:
-        eff_core = [t.lower() for t in core_tokens if t]
-        eff_variants = [t.lower() for t in (model_tokens or []) if t]
-
-    async with httpx.AsyncClient(
-        headers={"User-Agent": USER_AGENT}, timeout=REQUEST_TIMEOUT_SECONDS
-    ) as client:
-        use_serper = bool(os.getenv("SERPER_API_KEY", "").strip())
-        if use_serper:
-            batches = await asyncio.gather(
-                *[_serper_search(client, q, num_results=6) for q in queries],
-                return_exceptions=True,
-            )
-        else:
-            batches = await asyncio.gather(
-                *[_ddgs_search_safe(q, max_results=6) for q in queries],
-                return_exceptions=True,
-            )
-
-        # Also pull Exa store review pages when EXA_API_KEY is available
-        exa_rows: list[dict[str, Any]] = []
-        if os.getenv("EXA_API_KEY", "").strip():
-            exa_items = await _exa_lite_search(
-                client,
-                f"{product} amazon flipkart customer review pros cons",
-                num_results=4,
-                max_characters=400,
-            )
-            for item in exa_items:
-                exa_rows.append(
-                    {
-                        "href": item.get("permalink", ""),
-                        "title": item.get("title", ""),
-                        "body": item.get("text", ""),
-                    }
-                )
-
-    rows: list[dict[str, Any]] = list(exa_rows)
-    for batch in batches:
-        if isinstance(batch, list):
-            rows.extend(batch)
-
-    reviews: list[dict[str, Any]] = []
-    seen_texts: set[str] = set()
-
-    for row in rows:
-        url = str(row.get("href") or row.get("url") or "").strip()
-        if not url.startswith("http"):
-            continue
-        host = _extract_host(url)
-        matched_platform: str | None = None
-        for allowed in allowed_hosts:
-            if host == allowed or host.endswith(f".{allowed}"):
-                if "flipkart" in allowed:
-                    matched_platform = "Flipkart"
-                elif "amazon" in allowed:
-                    matched_platform = "Amazon"
-                elif "croma" in allowed:
-                    matched_platform = "Croma"
-                elif "reliancedigital" in allowed:
-                    matched_platform = "Reliance Digital"
-                elif "nykaa" in allowed:
-                    matched_platform = "Nykaa"
-                elif "myntra" in allowed:
-                    matched_platform = "Myntra"
-                break
-        if not matched_platform:
-            continue
-
-        row_title = re.sub(r"\s+", " ", str(row.get("title") or "").strip())
-        row_body = re.sub(r"\s+", " ", str(row.get("body") or "").strip())
-        combined_match_text = f"{row_title} {row_body} {url}"
-
-        if _has_star_variant_conflict(product, combined_match_text):
-            continue
-
-        p_match = compute_product_match(combined_match_text, eff_core, eff_variants)
-        if p_match < 0.55:
-            continue
-
-        raw_snippet = (
-            row_body if len(row_body) >= 25 else f"{row_title}: {row_body}".strip(": ")
-        )
-        if len(raw_snippet) < 25:
-            continue
-
-        snippet = (
-            raw_snippet[:317].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
-            if len(raw_snippet) > 320
-            else raw_snippet
-        )
-        key = snippet[:80].lower()
-        if key in seen_texts:
-            continue
-        seen_texts.add(key)
-
-        rating_val, _ = _extract_rating_and_count(combined_match_text, row.get("rating"))
-        reviews.append(
-            {
-                "store_source": f"{matched_platform} Store Review",
-                "platform": matched_platform,
-                "title": row_title[:100] or f"{matched_platform} Customer Review",
-                "text": snippet,
-                "rating": rating_val,
-                "url": url,
-                "p_match": p_match,
-            }
-        )
-        if len(reviews) >= 6:
-            break
-
-    return reviews

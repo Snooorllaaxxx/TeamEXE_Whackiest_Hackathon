@@ -36,7 +36,6 @@
         "*://localhost/*"
       ],
       "js": [
-        "voice_live.js",
         "content.js"
       ],
       "run_at": "document_idle"

@@ -103,16 +103,13 @@ _TITLE_PROMO_STRIP_RE = re.compile(
 
 _REMOVED_MARKERS = {"[deleted]", "[removed]"}
 _MIN_WORDS = 12
-_MIN_OFFICIAL_SPEC_WORDS = 8
-_MAX_OWNER_SNIPPETS = 10
-_MAX_SPEC_SNIPPETS = 1
-_MAX_OWNER_CHARS = 320
-_MAX_SPEC_CHARS = 220
-_MAX_TITLE_CHARS = 100
-_MAX_BULLET_COUNT = 6
-_MAX_BULLET_CHARS = 180
+_MAX_OWNER_SNIPPETS = 12
+_MAX_OWNER_CHARS = 340
+_MAX_TITLE_CHARS = 110
+_MAX_BULLET_COUNT = 8
+_MAX_BULLET_CHARS = 200
 _NEAR_DUP_THRESHOLD = 0.65
-_MIN_PRODUCT_MATCH = 0.50
+_MIN_PRODUCT_MATCH = 0.45
 
 _SEVERITY_WEIGHTS: dict[SeverityTier, float] = {
     "dealbreaker": 1.35,
@@ -156,21 +153,6 @@ _USABILITY_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PRIORITY_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "battery": ("battery", "sot", "screen on time", "mah", "charging", "charger", "standby", "drain", "endurance", "watt"),
-    "camera": ("camera", "photo", "video", "lens", "zoom", "low light", "night mode", "portrait", "sensor", "ois", "megapixel"),
-    "performance": ("performance", "gaming", "fps", "snapdragon", "dimensity", "chipset", "throttl", "thermal", "lag", "benchmark", "processor", "gpu", "cpu", "ryzen"),
-    "display": ("display", "screen", "amoled", "oled", "ltpo", "brightness", "nits", "120hz", "refresh rate", "green line", "flicker"),
-    "thermals": ("thermal", "throttl", "heating", "overheat", "fan noise", "cooling", "temp", "hot"),
-    "sound": ("sound", "audio", "bass", "treble", "eq", "driver", "mic", "codec", "ldac"),
-    "anc": ("anc", "noise cancell", "transparency", "isolation", "wind noise"),
-    "comfort": ("comfort", "fit", "clamp", "ear tip", "weight", "heavy", "ergonomic"),
-    "best value": ("value", "worth", "price", "bang for buck", "alternative", "cheaper", "budget", "deal", "overpriced", "better option"),
-    "cheapest": ("cheaper", "cheapest", "budget", "affordable", "price", "cost", "discount", "value", "save money", "alternative"),
-    "build quality": ("build", "hinge", "plastic", "metal", "sturdy", "durable", "quality", "creak"),
-    "reliability": ("reliable", "reliability", "months", "years", "broke", "failed", "warranty", "issue", "problem"),
-}
-
 _TIER_MODIFIERS = {
     "pro", "plus", "ultra", "max", "mini", "lite", "air", "fe", "se", "neo",
     "ce", "gt", "xl", "fold", "flip", "ti", "super", "studio", "extreme", "edge",
@@ -182,9 +164,7 @@ _ALNUM_MODEL_RE = re.compile(r"^([a-z]{0,3})(\d+)([a-z]{0,3})$")
 def _extract_domain(url: str) -> str:
     try:
         host = urlparse(url or "").netloc.lower().strip()
-        if host.startswith("www."):
-            host = host[4:]
-        return host
+        return host[4:] if host.startswith("www.") else host
     except ValueError:
         return ""
 
@@ -204,7 +184,7 @@ def clean_listing_inputs(
     title: str,
     bullets: list[str] | None = None,
 ) -> tuple[str, list[str]]:
-    """Trim title (<=120 chars) and keep up to 10 concrete spec bullets (<=240 chars each)."""
+    """Trim title and keep up to 8 concrete product claim bullets (removing promo/EMI noise)."""
     raw_title = re.sub(r"\s+", " ", (title or "").strip())
     stripped_title = _TITLE_PROMO_STRIP_RE.sub("", raw_title).strip(" -–—|/,;")
     clean_title = _trim_text(
@@ -215,9 +195,7 @@ def clean_listing_inputs(
     seen: set[str] = set()
     for raw_bullet in bullets or []:
         text = re.sub(r"\s+", " ", str(raw_bullet or "").strip())
-        if len(text) < 8:
-            continue
-        if _BULLET_NOISE_RE.search(text):
+        if len(text) < 8 or _BULLET_NOISE_RE.search(text):
             continue
         trimmed = _trim_text(text, _MAX_BULLET_CHARS, add_ellipsis=False)
         key = trimmed.lower()
@@ -238,10 +216,7 @@ def _is_removed_or_deleted(text: str) -> bool:
     lowered = stripped.lower()
     if lowered in _REMOVED_MARKERS:
         return True
-    for line in lowered.splitlines():
-        if line.strip() in _REMOVED_MARKERS:
-            return True
-    return False
+    return any(line.strip() in _REMOVED_MARKERS for line in lowered.splitlines())
 
 
 def _has_spam_or_listicle(text: str, permalink: str = "") -> bool:
@@ -250,10 +225,7 @@ def _has_spam_or_listicle(text: str, permalink: str = "") -> bool:
         return True
     if _LISTICLE_RE.search(text):
         return True
-    domain = _extract_domain(permalink)
-    if domain in _BLOCKED_SPAM_DOMAINS:
-        return True
-    return False
+    return _extract_domain(permalink) in _BLOCKED_SPAM_DOMAINS
 
 
 def _is_valid_source_url(url: str, source: str) -> bool:
@@ -278,9 +250,7 @@ def _token_similarity(tokens_a: set[str], tokens_b: set[str]) -> float:
     if not tokens_a or not tokens_b:
         return 0.0
     union = len(tokens_a | tokens_b)
-    if union == 0:
-        return 0.0
-    return len(tokens_a & tokens_b) / union
+    return (len(tokens_a & tokens_b) / union) if union else 0.0
 
 
 def _is_near_duplicate(
@@ -288,10 +258,7 @@ def _is_near_duplicate(
     accepted_token_sets: list[set[str]],
     threshold: float = _NEAR_DUP_THRESHOLD,
 ) -> bool:
-    for existing in accepted_token_sets:
-        if _token_similarity(cand_tokens, existing) > threshold:
-            return True
-    return False
+    return any(_token_similarity(cand_tokens, existing) > threshold for existing in accepted_token_sets)
 
 
 def _dedup_key(text: str) -> str:
@@ -306,40 +273,6 @@ def classify_evidence_severity(text: str) -> SeverityTier:
     if _COSMETIC_RE.search(text or ""):
         return "cosmetic"
     return "usability"
-
-
-def matches_user_priority(
-    text: str,
-    user_priorities: str | list[str] | None,
-) -> bool:
-    if not user_priorities:
-        return False
-    priorities = [user_priorities] if isinstance(user_priorities, str) else list(user_priorities)
-    lowered = (text or "").lower()
-    for priority in priorities:
-        clean_priority = str(priority or "").strip().lower()
-        if not clean_priority:
-            continue
-        keywords = _PRIORITY_KEYWORDS.get(clean_priority)
-        if keywords:
-            if any(kw in lowered for kw in keywords):
-                return True
-        else:
-            tokens = [tok for tok in re.findall(r"[a-z0-9]+", clean_priority) if len(tok) >= 3]
-            if any(tok in lowered for tok in tokens):
-                return True
-    return False
-
-
-def matches_specific_query(text: str, specific_query: str) -> bool:
-    clean = (specific_query or "").strip().lower()
-    if not clean:
-        return False
-    lowered = (text or "").lower()
-    if clean in lowered:
-        return True
-    tokens = [tok for tok in re.findall(r"[a-z0-9]+", clean) if len(tok) >= 3]
-    return bool(tokens) and all(tok in lowered for tok in tokens)
 
 
 def _tokenize_text(text: str) -> list[str]:
@@ -360,6 +293,8 @@ def _has_conflicting_sibling_variant(
     core_tokens: list[str],
     variant_tokens: list[str],
 ) -> bool:
+    """Reject texts that ONLY discuss a different sibling variant (e.g. '15 Pro' when auditing '15'),
+    while PRESERVING comparison discussions that explicitly mention BOTH ('15 vs 15 Pro')."""
     if not text_tokens:
         return False
 
@@ -367,12 +302,23 @@ def _has_conflicting_sibling_variant(
     norm_variants = [t.lower() for t in variant_tokens if t]
     target_all = set(norm_core) | set(norm_variants)
 
-    anchor_tokens = set(norm_variants) | (set(norm_core[-1:]) if norm_core else set())
-    for idx, tok in enumerate(text_tokens[:-1]):
+    anchor_tokens = (
+        set(norm_variants)
+        if norm_variants
+        else (set(norm_core[-1:]) if norm_core else set())
+    )
+    anchor_mentions = 0
+    conflict_mentions = 0
+    for idx, tok in enumerate(text_tokens):
         if tok in anchor_tokens:
-            next_tok = text_tokens[idx + 1]
+            anchor_mentions += 1
+            next_tok = text_tokens[idx + 1] if idx + 1 < len(text_tokens) else ""
             if next_tok in _TIER_MODIFIERS and next_tok not in target_all:
-                return True
+                conflict_mentions += 1
+
+    # Only a conflict if EVERY mention of the anchor is qualified by a different tier modifier
+    if anchor_mentions > 0 and conflict_mentions == anchor_mentions:
+        return True
 
     missing_alnum_variants = [
         v for v in norm_variants if v not in token_set and _ALNUM_MODEL_RE.match(v)
@@ -425,23 +371,21 @@ def compute_product_match(
             collapsed = tok.replace("-", "")
             if collapsed in token_set or tok in lowered_text:
                 return True
-            # Match shortened model suffixes like 'xm5' from 'wh-1000xm5'
             short_m = re.search(r"([a-z]{1,3}\d{1,2})$", collapsed)
             if short_m and len(short_m.group(1)) >= 3 and short_m.group(1) in token_set:
                 return True
         return False
 
-    if norm_core:
-        core_hits = sum(1 for tok in norm_core if _token_present(tok))
-        core_overlap = core_hits / len(norm_core)
-    else:
-        core_overlap = 0.0
-
-    if norm_variants:
-        variant_hits = sum(1 for tok in norm_variants if _token_present(tok))
-        variant_overlap = variant_hits / len(norm_variants)
-    else:
-        variant_overlap = core_overlap
+    core_overlap = (
+        sum(1 for tok in norm_core if _token_present(tok)) / len(norm_core)
+        if norm_core
+        else 0.0
+    )
+    variant_overlap = (
+        sum(1 for tok in norm_variants if _token_present(tok)) / len(norm_variants)
+        if norm_variants
+        else core_overlap
+    )
 
     if norm_core and norm_variants:
         score = 0.4 * core_overlap + 0.6 * variant_overlap
@@ -460,11 +404,11 @@ def compute_authenticity_score(
     item: dict[str, Any],
     now_utc: float,
 ) -> tuple[int, Literal["High Trust", "Genuine", "Caution"], list[str]]:
-    """Transparent 0-100 authenticity score explaining WHY a review was picked as genuine.
+    """Transparent 0-100 human-authenticity score checking account age, karma, interactions & depth.
 
     Components:
       1. Account Trust (0-30 pts): account age, karma, post/subreddit diversity
-      2. Community Consensus (0-25 pts): upvotes + reply-thread agreement/dispute
+      2. Discussion Interactions & Consensus (0-25 pts): upvotes, reply count, reply agreement/dispute
       3. Ownership & Substance Depth (0-25 pts): first-person usage, duration, concrete specifics
       4. Product Exactness & Recency (0-20 pts): P_match + discussion age
     """
@@ -474,6 +418,7 @@ def compute_authenticity_score(
 
     # 1. Account Trust (0-30 pts)
     acct_age = item.get("account_age_days")
+    acct_age_exact = bool(item.get("account_age_is_exact", False))
     karma = item.get("author_karma")
     post_count = item.get("author_post_count")
     sub_div = item.get("subreddit_diversity")
@@ -493,9 +438,11 @@ def compute_authenticity_score(
             elif acct_age >= 60:
                 acct_pts += 4
                 reasons.append(f"{int(acct_age // 30)}mo account")
-            elif acct_age < 30:
+            elif acct_age < 30 and acct_age_exact:
                 acct_pts -= 5
                 reasons.append("New account (<30d)")
+            elif acct_age >= 1:
+                acct_pts += 3
 
         if isinstance(karma, (int, float)):
             if karma >= 5000:
@@ -510,7 +457,7 @@ def compute_authenticity_score(
             elif karma >= 50:
                 acct_pts += 3
                 reasons.append(f"{int(karma)} karma")
-            elif karma < 15:
+            elif karma < 15 and acct_age_exact:
                 acct_pts -= 3
                 reasons.append("Low karma")
 
@@ -529,12 +476,16 @@ def compute_authenticity_score(
         else:
             acct_pts += 4
     else:
-        # Neutral baseline when external user profile API was rate-limited or non-Reddit source
-        acct_pts = 16 if source in {"hackernews", "stackexchange"} else 14
+        if source in {"hackernews", "stackexchange"} or item.get("is_reputed_forum"):
+            acct_pts = 16
+        elif source == "quora":
+            acct_pts = 15
+        else:
+            acct_pts = 14
 
     acct_pts = max(0, min(30, acct_pts))
 
-    # 2. Community Consensus (0-25 pts)
+    # 2. Discussion Interactions & Consensus (0-25 pts)
     score_val = int(item.get("score") or 0)
     if score_val >= 0:
         upvote_pts = min(14, int(round(3.8 * math.log1p(score_val))))
@@ -544,12 +495,14 @@ def compute_authenticity_score(
 
     if score_val >= 10:
         reasons.append(f"{score_val} upvotes")
-    elif score_val >= 3:
+    elif score_val >= 3 and source == "reddit":
         reasons.append(f"{score_val}↑")
 
+    reply_count = int(item.get("reply_count") or 0)
     reply_agreement = str(item.get("reply_agreement") or "none")
     agree_n = int(item.get("agreeing_replies") or 0)
     disagree_n = int(item.get("disagreeing_replies") or 0)
+
     if reply_agreement == "agreed":
         consensus_pts = 11
         reasons.append(f"{agree_n} agreeing {'reply' if agree_n == 1 else 'replies'}")
@@ -559,6 +512,9 @@ def compute_authenticity_score(
     elif reply_agreement == "disputed":
         consensus_pts = -6
         reasons.append(f"Disputed in replies ({disagree_n})")
+    elif reply_count >= 3:
+        consensus_pts = 8
+        reasons.append(f"{reply_count} replies")
     else:
         consensus_pts = 5
 
@@ -592,7 +548,6 @@ def compute_authenticity_score(
     match_pts = int(round(12 * min(1.0, max(0.0, p_match))))
 
     created_utc = float(item.get("created_utc") or 0.0)
-    age_days: int | None = None
     if created_utc > 0:
         age_days = max(0, int((now_utc - created_utc) / 86400.0))
         if age_days <= 180:
@@ -610,9 +565,9 @@ def compute_authenticity_score(
     rel_pts = max(0, min(20, match_pts + recency_pts))
 
     total = max(5, min(100, acct_pts + comm_pts + depth_pts + rel_pts))
-    if total >= 76:
+    if total >= 74:
         tier: Literal["High Trust", "Genuine", "Caution"] = "High Trust"
-    elif total >= 54:
+    elif total >= 52:
         tier = "Genuine"
     else:
         tier = "Caution"
@@ -627,18 +582,10 @@ def prefilter_community_evidence(
     raw_items: list[dict[str, Any]],
     core_tokens: list[str] | None = None,
     variant_tokens: list[str] | None = None,
-    user_priority: str = "Best Value",
-    user_priorities: list[str] | None = None,
-    specific_query: str = "",
 ) -> tuple[list[dict[str, Any]], int]:
-    """Stage 1 surface filter: remove spam/invalid URLs/off-product noise & shortlist top candidates."""
+    """Stage 1 filter: drop spam/deleted/invalid URLs/off-product noise & shortlist top candidates."""
     scanned = len(raw_items)
     now_utc = time.time()
-
-    effective_priorities = [p.strip() for p in (user_priorities or []) if p and p.strip()]
-    if not effective_priorities and user_priority and user_priority.strip():
-        effective_priorities = [user_priority.strip()]
-
     best_by_key: dict[str, tuple[float, dict[str, Any]]] = {}
 
     for item in raw_items:
@@ -648,19 +595,14 @@ def prefilter_community_evidence(
         if not isinstance(raw_text, str):
             continue
         text = raw_text.strip()
-        if _is_removed_or_deleted(text):
-            continue
-
-        is_official_spec = bool(item.get("is_official_spec", False))
-        min_words = _MIN_OFFICIAL_SPEC_WORDS if is_official_spec else _MIN_WORDS
-        if len(text.split()) < min_words:
+        if _is_removed_or_deleted(text) or len(text.split()) < _MIN_WORDS:
             continue
 
         source_raw = str(item.get("source") or "reddit").strip().lower()
         source = (
             source_raw
-            if source_raw in {"reddit", "hackernews", "stackexchange", "exa"}
-            else "reddit"
+            if source_raw in {"reddit", "quora", "forums", "hackernews", "stackexchange"}
+            else "forums"
         )
         permalink = str(item.get("permalink") or item.get("url") or "").strip()
         if not _is_valid_source_url(permalink, source):
@@ -672,7 +614,6 @@ def prefilter_community_evidence(
         p_match = compute_product_match(
             match_haystack, core_tokens or [], variant_tokens or []
         )
-        # Comments extracted from an already product-verified Reddit thread inherit thread relevance
         if item.get("thread_matched") and p_match < 0.78:
             body_tokens = _tokenize_text(str(item.get("raw_body") or text))
             if item.get("is_alternative_thread") or not _has_conflicting_sibling_variant(
@@ -692,38 +633,32 @@ def prefilter_community_evidence(
             created_val = 0.0
 
         severity = classify_evidence_severity(text)
-        priority_hit = matches_user_priority(text, effective_priorities)
-        query_hit = matches_specific_query(text, specific_query)
         owner_sig = has_genuine_owner_signal(text)
-
         age_days = (
             max(0, int((now_utc - created_val) / 86400.0)) if created_val > 0 else None
         )
-        age_decay = math.exp(-0.0022 * (age_days if age_days is not None else 365))
+        age_decay = math.exp(-0.0020 * (age_days if age_days is not None else 365))
         prelim_rank = (
             p_match
             * (1.0 + math.log1p(max(0, score_val)))
             * age_decay
             * (_SEVERITY_WEIGHTS.get(severity, 1.0))
             * (1.35 if owner_sig else 0.85)
-            * (1.25 if priority_hit else 1.0)
-            * (1.35 if query_hit else 1.0)
+            * (1.25 if source == "reddit" else 1.0)
             * (1.25 if item.get("reply_agreement") == "agreed" else 1.0)
             * (0.65 if item.get("reply_agreement") == "disputed" else 1.0)
         )
 
         community = str(item.get("community") or item.get("subreddit") or "")
         domain = _extract_domain(permalink) or community.lower() or source
-
         display_body = str(item.get("display_text") or text).strip()
+
         normalized = {
             "source": source,
             "community": community,
             "domain": domain,
             "title": str(item.get("title") or "").strip()[:120],
-            "text": _trim_text(
-                display_body, _MAX_SPEC_CHARS if is_official_spec else _MAX_OWNER_CHARS
-            ),
+            "text": _trim_text(display_body, _MAX_OWNER_CHARS),
             "raw_body": str(item.get("raw_body") or display_body),
             "author": str(item.get("author") or "").strip(),
             "score": score_val,
@@ -737,12 +672,12 @@ def prefilter_community_evidence(
             "disagreeing_replies": int(item.get("disagreeing_replies") or 0),
             "top_reply_excerpt": str(item.get("top_reply_excerpt") or ""),
             "is_alternative_thread": bool(item.get("is_alternative_thread", False)),
-            "is_official_spec": is_official_spec,
+            "is_reputed_forum": bool(item.get("is_reputed_forum", False)),
             "severity": severity,
-            "matches_priority": priority_hit or query_hit,
             "p_match": p_match,
             "prelim_rank": round(prelim_rank, 4),
             "account_age_days": item.get("account_age_days"),
+            "account_age_is_exact": bool(item.get("account_age_is_exact", False)),
             "author_karma": item.get("author_karma"),
             "author_post_count": item.get("author_post_count"),
             "subreddit_diversity": item.get("subreddit_diversity"),
@@ -757,8 +692,7 @@ def prefilter_community_evidence(
         entry[1]
         for entry in sorted(best_by_key.values(), key=lambda x: x[0], reverse=True)
     ]
-    # Keep top 35 pre-filtered candidates for Stage 2 author enrichment + final selection
-    return ranked[:35], scanned
+    return ranked[:40], scanned
 
 
 def score_and_finalize_evidence(
@@ -766,10 +700,9 @@ def score_and_finalize_evidence(
     scanned: int,
     authors_checked: int = 0,
 ) -> tuple[list[dict[str, Any]], Telemetry, SourceBreakdown]:
-    """Stage 2 finalization: compute transparent Authenticity Score, deduplicate, and assign [S#] IDs."""
+    """Stage 2 finalization: compute Authenticity Score, balance sources, deduplicate & assign [S#]."""
     now_utc = time.time()
     owners: list[dict[str, Any]] = []
-    specs: list[dict[str, Any]] = []
 
     for item in candidates:
         auth_score, auth_tier, auth_reasons = compute_authenticity_score(item, now_utc)
@@ -777,19 +710,13 @@ def score_and_finalize_evidence(
         enriched["authenticity_score"] = auth_score
         enriched["authenticity_tier"] = auth_tier
         enriched["authenticity_reasons"] = auth_reasons
-        # Composite final rank: Authenticity * relevance/priority/severity
         final_rank = (
             (auth_score / 100.0)
             * (1.0 + 0.25 * float(item.get("prelim_rank") or 0.0))
-            * (1.2 if item.get("matches_priority") else 1.0)
             * (1.15 if item.get("is_alternative_thread") else 1.0)
         )
         enriched["weight"] = round(final_rank, 4)
-
-        if enriched.get("is_official_spec"):
-            specs.append(enriched)
-        else:
-            owners.append(enriched)
+        owners.append(enriched)
 
     owners.sort(
         key=lambda d: (
@@ -799,107 +726,101 @@ def score_and_finalize_evidence(
         ),
         reverse=True,
     )
-    specs.sort(key=lambda d: d["weight"], reverse=True)
 
     present_sources = {d.get("source", "reddit") for d in owners}
-    has_reddit_or_forums = bool(present_sources & {"reddit", "exa"})
+    has_primary_forums = bool(present_sources & {"reddit", "quora", "forums"})
 
-    accepted_owner_tokens: list[set[str]] = []
-    selected_owners: list[dict[str, Any]] = []
+    accepted_tokens: list[set[str]] = []
+    selected: list[dict[str, Any]] = []
     url_counts: dict[str, int] = {}
     src_counts: dict[str, int] = {}
 
-    # Seed up to 2 high-trust comparison/alternative sources first so peer mentions reach synthesis
+    def _can_add(item: dict[str, Any], max_per_thread: int = 2) -> bool:
+        post_base = item["permalink"].split("/_/")[0]
+        if url_counts.get(post_base, 0) >= max_per_thread:
+            return False
+        cand_tokens = _content_token_set(item["text"])
+        return not _is_near_duplicate(cand_tokens, accepted_tokens)
+
+    def _add(item: dict[str, Any]) -> None:
+        post_base = item["permalink"].split("/_/")[0]
+        src = str(item.get("source") or "reddit")
+        selected.append(item)
+        accepted_tokens.append(_content_token_set(item["text"]))
+        url_counts[post_base] = url_counts.get(post_base, 0) + 1
+        src_counts[src] = src_counts.get(src, 0) + 1
+
+    # 1. Seed up to 2 comparison/alternative sources so real peer mentions reach synthesis
     for item in owners:
         if not item.get("is_alternative_thread") or item["authenticity_score"] < 45:
             continue
-        post_base = item["permalink"].split("/_/")[0]
-        if url_counts.get(post_base, 0) >= 1:
-            continue
-        cand_tokens = _content_token_set(item["text"])
-        if _is_near_duplicate(cand_tokens, accepted_owner_tokens):
-            continue
-        src = str(item.get("source") or "reddit")
-        selected_owners.append(item)
-        accepted_owner_tokens.append(cand_tokens)
-        url_counts[post_base] = url_counts.get(post_base, 0) + 1
-        src_counts[src] = src_counts.get(src, 0) + 1
-        if len(selected_owners) >= 2:
+        if _can_add(item, max_per_thread=1):
+            _add(item)
+        if len(selected) >= 2:
             break
 
-    seeded_links = {x["permalink"] for x in selected_owners}
+    # 2. Balanced cross-platform selection prioritizing Reddit + Quora + Reputed Forums
+    selected_links = {x["permalink"] for x in selected}
     for item in owners:
-        if item["permalink"] in seeded_links:
+        if item["permalink"] in selected_links:
             continue
         src = str(item.get("source") or "reddit")
-        # Keep diverse cross-forum coverage: don't let HN drown out Reddit & web review forums
-        if has_reddit_or_forums and src == "hackernews" and src_counts.get(src, 0) >= 2:
+        if has_primary_forums and src == "hackernews" and src_counts.get(src, 0) >= 2:
             continue
-        if len(present_sources) >= 2 and src == "reddit" and src_counts.get(src, 0) >= 6:
+        if has_primary_forums and src == "stackexchange" and src_counts.get(src, 0) >= 2:
             continue
-        if len(present_sources) >= 2 and src == "exa" and src_counts.get(src, 0) >= 3:
+        if len(present_sources) >= 2 and src == "reddit" and src_counts.get(src, 0) >= 7:
+            continue
+        if len(present_sources) >= 2 and src == "forums" and src_counts.get(src, 0) >= 3:
+            continue
+        if len(present_sources) >= 2 and src == "quora" and src_counts.get(src, 0) >= 2:
             continue
 
-        # Avoid too many comments from the exact same thread drowning out other threads
-        post_base = item["permalink"].split("/_/")[0]
-        if url_counts.get(post_base, 0) >= 2:
-            continue
-        cand_tokens = _content_token_set(item["text"])
-        if _is_near_duplicate(cand_tokens, accepted_owner_tokens):
-            continue
-        selected_owners.append(item)
-        accepted_owner_tokens.append(cand_tokens)
-        url_counts[post_base] = url_counts.get(post_base, 0) + 1
-        src_counts[src] = src_counts.get(src, 0) + 1
-        if len(selected_owners) >= _MAX_OWNER_SNIPPETS:
+        if _can_add(item, max_per_thread=2):
+            _add(item)
+            selected_links.add(item["permalink"])
+        if len(selected) >= _MAX_OWNER_SNIPPETS:
             break
 
-    # Backfill if strict source caps left open slots
-    if len(selected_owners) < _MAX_OWNER_SNIPPETS:
-        selected_links = {x["permalink"] for x in selected_owners}
+    # 3. Backfill any open slots if source caps left room
+    if len(selected) < _MAX_OWNER_SNIPPETS:
         for item in owners:
             if item["permalink"] in selected_links:
                 continue
             cand_tokens = _content_token_set(item["text"])
-            if _is_near_duplicate(cand_tokens, accepted_owner_tokens):
+            if _is_near_duplicate(cand_tokens, accepted_tokens):
                 continue
-            selected_owners.append(item)
-            accepted_owner_tokens.append(cand_tokens)
+            _add(item)
             selected_links.add(item["permalink"])
-            if len(selected_owners) >= _MAX_OWNER_SNIPPETS:
+            if len(selected) >= _MAX_OWNER_SNIPPETS:
                 break
 
-    accepted_spec_tokens: list[set[str]] = []
-    selected_specs: list[dict[str, Any]] = []
-    for item in specs:
-        cand_tokens = _content_token_set(item["text"])
-        if _is_near_duplicate(cand_tokens, accepted_spec_tokens):
-            continue
-        selected_specs.append(item)
-        accepted_spec_tokens.append(cand_tokens)
-        if len(selected_specs) >= _MAX_SPEC_SNIPPETS:
-            break
-
-    selected = selected_owners + selected_specs
+    selected.sort(
+        key=lambda d: (
+            1 if d.get("source") == "reddit" else 0,
+            d["authenticity_score"],
+            d["weight"],
+        ),
+        reverse=True,
+    )
     for idx, item in enumerate(selected, start=1):
         item["source_id"] = f"S{idx}"
-        # Drop bulky raw_body once scored
         item.pop("raw_body", None)
 
     verified = len(selected)
-    dropped = max(0, scanned - verified)
     telemetry = Telemetry(
         scanned=scanned,
-        dropped=dropped,
+        dropped=max(0, scanned - verified),
         verified=verified,
         authors_checked=authors_checked,
     )
 
     breakdown_counts = {
         "reddit": 0,
+        "quora": 0,
+        "forums": 0,
         "hackernews": 0,
         "stackexchange": 0,
-        "exa": 0,
         "stores": 0,
     }
     for item in selected:
@@ -908,26 +829,6 @@ def score_and_finalize_evidence(
             breakdown_counts[src] += 1
 
     return selected, telemetry, SourceBreakdown(**breakdown_counts)
-
-
-def clean_and_score_evidence(
-    raw_items: list[dict[str, Any]],
-    core_tokens: list[str] | None = None,
-    variant_tokens: list[str] | None = None,
-    user_priority: str = "Best Value",
-    user_priorities: list[str] | None = None,
-    specific_query: str = "",
-) -> tuple[list[dict[str, Any]], Telemetry, SourceBreakdown]:
-    """Convenience one-shot wrapper combining Stage 1 pre-filter and Stage 2 scoring."""
-    prefiltered, scanned = prefilter_community_evidence(
-        raw_items,
-        core_tokens=core_tokens,
-        variant_tokens=variant_tokens,
-        user_priority=user_priority,
-        user_priorities=user_priorities,
-        specific_query=specific_query,
-    )
-    return score_and_finalize_evidence(prefiltered, scanned, authors_checked=0)
 
 
 _GENERIC_STORE_REVIEW_RE = re.compile(
@@ -947,11 +848,9 @@ def select_and_rank_store_reviews(
     page_reviews: list[Any] | None = None,
     counterpart_reviews: list[dict[str, Any]] | None = None,
     current_url: str = "",
-    user_priorities: list[str] | None = None,
-    specific_query: str = "",
     start_source_num: int = 1,
 ) -> list[dict[str, Any]]:
-    """Rank on-page + counterpart store reviews, score authenticity, and assign [S#] IDs."""
+    """Rank on-page + cross-store buyer reviews, score authenticity, and assign [S#] IDs."""
     url_lower = (current_url or "").lower()
     if "amazon." in url_lower:
         current_platform = "Amazon"
@@ -974,16 +873,11 @@ def select_and_rank_store_reviews(
     ) -> tuple[float, SeverityTier, int, list[str]]:
         sev = classify_evidence_severity(text)
         weight = _SEVERITY_WEIGHTS.get(sev, 1.0)
-        if matches_user_priority(text, user_priorities):
-            weight *= 1.3
-        if matches_specific_query(text, specific_query):
-            weight *= 1.4
         if verified_purchase:
             weight *= 1.25
         if helpful_votes > 0:
             weight *= 1.0 + min(0.6, 0.15 * math.log1p(helpful_votes))
 
-        # Store review authenticity score (0-100)
         auth = 52
         reasons: list[str] = []
         if verified_purchase:
@@ -1033,7 +927,10 @@ def select_and_rank_store_reviews(
         else:
             full_text = re.sub(r"\s+", " ", str(raw or "").strip())
             title_part = f"{current_platform} Buyer Review"
-            verified = "verified purchase" in full_text.lower() or "certified buyer" in full_text.lower()
+            verified = (
+                "verified purchase" in full_text.lower()
+                or "certified buyer" in full_text.lower()
+            )
             helpful = 0
             date_str = ""
 
@@ -1080,7 +977,7 @@ def select_and_rank_store_reviews(
         if len(selected_page) >= _MAX_PAGE_REVIEWS:
             break
 
-    # 2. Counterpart store reviews
+    # 2. Cross-store buyer reviews
     scored_counterpart: list[tuple[float, dict[str, Any]]] = []
     for raw_item in counterpart_reviews or []:
         if not isinstance(raw_item, dict):
@@ -1093,9 +990,7 @@ def select_and_rank_store_reviews(
             continue
 
         trimmed = _trim_text(text, _MAX_STORE_REVIEW_CHARS)
-        verified = (
-            "verified" in trimmed.lower() or "certified buyer" in trimmed.lower()
-        )
+        verified = "verified" in trimmed.lower() or "certified buyer" in trimmed.lower()
         weight, sev, auth, reasons = _score_review(trimmed, verified_purchase=verified)
         tier = "High Trust" if auth >= 76 else ("Genuine" if auth >= 54 else "Caution")
         platform = str(raw_item.get("platform") or "Store")
@@ -1142,7 +1037,7 @@ def evaluate_seller_safety(
     seller_badges: list[str] | None = None,
     current_url: str = "",
 ) -> SellerSafety:
-    """Evaluate seller reliability using seller identity, rating, fulfillment badges, & return policy."""
+    """Evaluate seller reliability using seller identity, rating, fulfillment badges & return policy."""
     clean_seller = (seller_name or "").strip()
     policy_clean = (return_policy or "").strip()
     policy_lower = policy_clean.lower()
@@ -1157,9 +1052,11 @@ def evaluate_seller_safety(
     high_risk_flags = 0
     medium_risk_flags = 0
 
-    # Seller identity
     if not clean_seller or clean_seller.lower() in {"unknown", "n/a", "none"}:
-        if any(d in url_lower for d in ("croma.com", "reliancedigital.in", "nykaa.com", "apple.com", "samsung.com")):
+        if any(
+            d in url_lower
+            for d in ("croma.com", "reliancedigital.in", "nykaa.com", "apple.com", "samsung.com")
+        ):
             host = _extract_domain(current_url)
             clean_seller = host or "Direct Retailer"
             positive_signals.append("Direct authorized retailer storefront")
@@ -1180,12 +1077,10 @@ def evaluate_seller_safety(
             positive_signals.append(f"Recognized high-volume/authorized seller ({clean_seller})")
             trust_score += 12
 
-    # Fulfillment / Assurance badges
     if any(b in badges_lower for b in ("fulfilled", "assured", "official", "authorized", "prime")):
         positive_signals.append(f"Platform protection badge: {', '.join(badges[:2])}")
         trust_score += 10
 
-    # Seller rating parsing (e.g., "4.6/5" or "88% positive")
     if rating_clean:
         pct_m = re.search(r"(\d{2,3})\s*%", rating_clean)
         star_m = re.search(r"([1-5](?:\.[0-9])?)\s*(?:/\s*5|★|out\s+of\s+5)?", rating_clean)
@@ -1195,11 +1090,15 @@ def evaluate_seller_safety(
                 positive_signals.append(f"Strong seller feedback ({rating_clean})")
                 trust_score += 8
             elif pct < 70:
-                warnings.append(f"Low seller positive rating ({rating_clean}) — higher risk of fulfillment or returns issues.")
+                warnings.append(
+                    f"Low seller positive rating ({rating_clean}) — higher risk of fulfillment or returns issues."
+                )
                 high_risk_flags += 1
                 trust_score -= 22
             else:
-                warnings.append(f"Mixed seller feedback ({rating_clean}); check recent seller reviews.")
+                warnings.append(
+                    f"Mixed seller feedback ({rating_clean}); check recent seller reviews."
+                )
                 medium_risk_flags += 1
                 trust_score -= 8
         elif star_m:
@@ -1212,7 +1111,6 @@ def evaluate_seller_safety(
                 high_risk_flags += 1
                 trust_score -= 20
 
-    # Return policy checks
     if "service center replacement" in policy_lower or "service centre replacement" in policy_lower:
         warnings.append(
             "Service center replacement only: defective units must go to a brand service center rather than easy marketplace return."

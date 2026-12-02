@@ -824,7 +824,6 @@
       return_policy: extractReturnPolicy(jsonLd.return_policy),
       price_inr: extractPriceInr(jsonLd.price_inr),
       product_category: productCategory,
-      tech_subtype: productCategory,
     };
   }
 
@@ -1319,14 +1318,19 @@
 
   function scrollToClaim(exactPageText, index) {
     let target = null;
-    if (typeof index === "number" && overlayState.anchors[index]) {
-      target = overlayState.anchors[index];
-    }
-    if (!target && exactPageText) {
+    if (exactPageText) {
       const needle = normalizeText(exactPageText).toLowerCase();
-      target = overlayState.anchors.find(
-        (a) => normalizeText(a.marker.exact_page_text).toLowerCase() === needle
-      );
+      target =
+        overlayState.anchors.find(
+          (a) => normalizeText(a.marker.exact_page_text).toLowerCase() === needle
+        ) ||
+        overlayState.anchors.find((a) => {
+          const hay = normalizeText(a.marker.exact_page_text).toLowerCase();
+          return hay.includes(needle) || needle.includes(hay);
+        });
+    }
+    if (!target && typeof index === "number" && overlayState.anchors[index]) {
+      target = overlayState.anchors[index];
     }
     if (!target) return false;
 
@@ -1357,7 +1361,6 @@
           data: {
             title: data.title,
             product_category: data.product_category,
-            tech_subtype: data.tech_subtype,
           },
         });
       } catch (err) {

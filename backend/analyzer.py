@@ -59,8 +59,8 @@ GEMINI_MODEL_CANDIDATES: tuple[str, ...] = tuple(
         for m in (
             os.getenv("GEMINI_MODEL", "").strip(),
             "gemini-3.5-flash-lite",
-            "gemini-3.8-flash",
-            "gemini-2.0-flash",
+            "gemini-4-hydrogen",
+            "gemini-3.1-flash-lite",
         )
         if m
     )
@@ -71,143 +71,54 @@ ELEVENLABS_MODEL_ID = "eleven_flash_v2_5"
 ELEVENLABS_OUTPUT_FORMAT = "mp3_44100_128"
 DEFAULT_ELEVENLABS_VOICE_ID = "JBFqnCBsd6RMkjVDRZzb"
 
-_MAX_OUTPUT_TOKENS = 2200
+_MAX_OUTPUT_TOKENS = 4096
 
 _SYSTEM_INSTRUCTION = (
     "You are GroundTruth, a rigorous consumer advocate auditing e-commerce product listings "
-    "using authentic community discussions (Reddit, HN, StackExchange, forums) and cross-store "
-    "buyer reviews. Always cite ONLY the provided [S#] source IDs (never invent URLs), stay "
-    "strictly within the product's real category, highlight concrete features users appreciate "
-    "(pros), concrete complaints (cons), claim mismatches against the listing, and real named "
-    "Brand + Model alternatives mentioned by users."
+    "using authentic human discussions (Reddit, Quora, forums, HN, StackExchange) and "
+    "cross-store buyer reviews. Always cite ONLY the provided [S#] source IDs (never invent "
+    "URLs), stay strictly within the product's real category, give every pro and con a crisp "
+    "2-4 word contextual Title Case feature/issue name (NEVER sentence fragments), compare "
+    "website claims verbatim against real owner reports, and ALWAYS provide 3 real same-category "
+    "Brand + Model alternatives."
 )
 
-_CATEGORY_PROFILES: dict[str, dict[str, Any]] = {
+_CATEGORY_PROFILES: dict[str, dict[str, str]] = {
     "cooling_appliance": {
         "focus": "cooling effectiveness, room coverage (sq ft/CFM/tonnage), honeycomb pad durability, water pump/blower reliability, noise (dB), leakage, power draw, and brand service",
         "forbid": "NEVER mention battery life, charging port, camera, display screen, GPU, RAM, or skin irritation.",
-        "fallback_radar": [
-            "Cooling & room fit: small coolers struggle in humid or large rooms without cross-ventilation.",
-            "Pump & motor wear: water pump jamming, blower bearing noise, and louver motor wear are common after 1-2 summers.",
-            "Maintenance & leaks: hard-water scaling clogs honeycomb pads and loose drain plugs can leak.",
-        ],
-        "fallback_checklist": [
-            "Inspect cabinet, castor wheels, and water tank base for transit cracks before discarding packaging.",
-            "Fill the tank and test both blower and pump for 10 minutes to rule out leaks or abnormal motor noise.",
-            "Verify warranty card, serial sticker, and authorized service coverage in your pin code.",
-        ],
     },
     "home_appliance": {
         "focus": "real-world cleaning/heating/cooling output, motor/compressor durability, energy rating, noise/vibration, water/steam leaks, spare parts, and brand service",
         "forbid": "NEVER mention battery drain, charging port, camera, GPU, or smartphone display.",
-        "fallback_radar": [
-            "Motor & PCB wear: compressor, heating element, or PCB failures are the main post-warranty repair costs.",
-            "Noise & seals: check vibration under full load and door/gasket seals early within the return window.",
-            "Service turnaround: installation and spare part availability vary significantly by city.",
-        ],
-        "fallback_checklist": [
-            "Record an unboxing video inspecting body panels, door seals, and power cord for transit dents.",
-            "Run a test cycle at normal load to check unusual vibration, burning smell, or leaks.",
-            "Confirm exact model number, star rating, and brand warranty registration before return window ends.",
-        ],
     },
     "footwear_apparel": {
         "focus": "sole durability & glue separation, midsole cushioning & arch support, true-to-size fit/width, wet grip, stitching/fabric quality after washes, and counterfeit risk",
         "forbid": "NEVER mention battery, charging port, thermal throttling, camera, display, or firmware.",
-        "fallback_radar": [
-            "Sole & adhesive wear: outsole peeling and midsole flattening are the top durability complaints.",
-            "Sizing & comfort: narrow toe boxes or heel slip cause blisters if sizing runs small.",
-            "Seller authenticity: third-party marketplace listings carry higher counterfeit or poor-stitching risk.",
-        ],
-        "fallback_checklist": [
-            "Inspect stitching, glue seams along the sole, and insole branding immediately on arrival.",
-            "Try both left and right units indoors on a clean floor to verify true-to-size fit.",
-            "Keep original tags and box intact until fit and comfort are confirmed.",
-        ],
     },
     "beauty_personal_care": {
         "focus": "active ingredient efficacy, skin/scalp irritation, breakouts, fragrance/alcohol sensitivity, texture/white cast, and seal/expiry authenticity",
         "forbid": "NEVER mention battery, charging port, camera, GPU, or display.",
-        "fallback_radar": [
-            "Irritation & breakouts: active acids, retinoids, or added fragrance can trigger redness or purging.",
-            "Oxidation & stability: active serums lose potency if shipped hot or stored poorly.",
-            "Batch authenticity: verify factory tamper seals and expiry dates from third-party sellers.",
-        ],
-        "fallback_checklist": [
-            "Check tamper seal, batch code, manufacturing date, and expiry date before opening.",
-            "Inspect color and odor immediately to rule out oxidized or tampered stock.",
-            "Patch-test on the inner forearm or jawline for 24-48 hours before full application.",
-        ],
     },
     "laptop_pc": {
         "focus": "sustained CPU/GPU performance & GPU TGP wattage, thermal throttling & fan noise, battery Wh & iGPU presence, display brightness/sRGB/refresh, RAM/SSD upgradeability, and hinge/chassis durability",
         "forbid": "Stay focused strictly on PC/laptop hardware, thermals, display, and value.",
-        "fallback_radar": [
-            "Thermal throttling: compact chassis often hit high CPU temps and throttle sustained clocks under load.",
-            "Battery & GPU TGP: confirm whether the CPU includes an iGPU and verify actual GPU wattage.",
-            "Hinge & panel QC: inspect hinge flex, backlight bleed, and dead pixels within the return window.",
-        ],
-        "fallback_checklist": [
-            "Record an uncut unboxing video showing intact factory seals and matching serial number.",
-            "Verify exact CPU, GPU, RAM speed, and SSD capacity in Task Manager / Device Manager.",
-            "Test screen uniformity, keyboard, trackpad, ports, and charging immediately.",
-        ],
     },
     "smartphone_tablet": {
         "focus": "battery life & charging thermals, real-world camera quality, display reliability (green line/burn-in/brightness), chipset throttling, software updates/bloatware, and 5G reception",
         "forbid": "Stay focused strictly on smartphone/tablet hardware, software, and reliability.",
-        "fallback_radar": [
-            "Battery & thermals: monitor standby drain and heating during fast charging or gaming.",
-            "Display & port durability: watch for AMOLED tint/green-line reports and USB-C port looseness.",
-            "Software updates: verify bloatware, ad prompts, and brand OS update reliability.",
-        ],
-        "fallback_checklist": [
-            "Record an uncut unboxing video showing factory seals and matching IMEI on box and device.",
-            "Test display uniformity, touch response, speakers, cameras, SIM/5G, and fast charging immediately.",
-            "Verify warranty activation date on the official brand portal before sharing an open-box OTP.",
-        ],
     },
     "audio_wearable": {
         "focus": "sound quality & call mic clarity, ANC effectiveness, hinge/headband build durability, fit & long-session comfort, battery degradation, and Bluetooth/multipoint stability",
         "forbid": "NEVER mention GPU, RAM, camera, or cooling capacity.",
-        "fallback_radar": [
-            "Hinge & headband stress: check reports of hinge cracking or earpad peeling over 6-12 months.",
-            "Battery imbalance: uneven left/right drain or battery degradation after 1 year.",
-            "Mic & ANC reality: outdoor call noise cancellation and wind handling often trail marketing claims.",
-        ],
-        "fallback_checklist": [
-            "Verify serial number authenticity in the official companion app right out of the box.",
-            "Test both channels at low/high volume, ANC/transparency modes, and an outdoor voice call.",
-            "Inspect hinge joints, charging contacts, and case lid tightness within the return window.",
-        ],
     },
     "camera_tv": {
         "focus": "real-world picture/video quality, HDR brightness & panel uniformity (TVs) or autofocus/low-light/overheating (cameras), smart OS speed/ads, ports, and warranty",
         "forbid": "Stay focused strictly on camera/TV image quality, hardware, and reliability.",
-        "fallback_radar": [
-            "Panel uniformity: check for dead pixels, clouding, or backlight bleed on dark screens.",
-            "OS & thermal limits: budget smart TVs lag over time; compact cameras can overheat in 4K video.",
-            "Warranty & installation: confirm panel warranty duration and authorized installation terms.",
-        ],
-        "fallback_checklist": [
-            "Wait for authorized technician open-box inspection (for TVs) or record an uncut unboxing video.",
-            "Run solid-color screen tests for dead pixels/bleed and verify all HDMI/USB ports work.",
-            "Verify serial number and official brand warranty registration immediately.",
-        ],
     },
     "general_goods": {
         "focus": "build quality, material honesty, real-world durability, value for money, and seller authenticity/return coverage",
         "forbid": "NEVER mention irrelevant electronics parts like battery, charging port, camera, GPU, or display unless actually present in the listing.",
-        "fallback_radar": [
-            "Material & durability: verify listed materials hold up under daily wear without cracking or loosening.",
-            "Listing accuracy: confirm actual dimensions, capacity, and included accessories match photos.",
-            "Seller & returns: confirm return/replacement eligibility before opening sealed consumables.",
-        ],
-        "fallback_checklist": [
-            "Inspect the item immediately on delivery for transit damage, missing parts, or mismatched model.",
-            "Verify dimensions, capacity, and build finish against the listing description.",
-            "Keep packaging intact until you test core functionality within the return window.",
-        ],
     },
 }
 
@@ -237,8 +148,229 @@ _EXAGGERATED_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
+# =========================================================================
+# Contextual Feature Title Validation & Aspect Inference
+# =========================================================================
+_BAD_TITLE_START_RE = re.compile(
+    r"^(?:i\b|i'?ve\b|i'?m\b|my\b|we\b|they\b|he\b|she\b|it\b|it'?s\b|this\b|that\b|"
+    r"these\b|those\b|users?\b|owners?\b|people\b|buyers?\b|reviewers?\b|"
+    r"after\b|been\b|using\b|bought\b|got\b|had\b|just\b|honestly\b|overall\b|"
+    r"very\b|really\b|so\b|also\b|however\b|although\b|if\s+you\b|don'?t\b|"
+    r"good\s+product|nice\s+product|great\s+product|bad\s+product|awesome\s+product|"
+    r"worth\s+it|love\s+this|hate\s+this|best\s+product|worst\s+product|[1-5](?:\.[0-9])?/5)",
+    re.IGNORECASE,
+)
 
-def _get_category_profile(category: str) -> dict[str, Any]:
+_DANGLING_TITLE_END_WORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "has",
+    "have", "in", "into", "is", "it", "its", "my", "of", "on", "or", "our", "so",
+    "than", "that", "the", "their", "this", "to", "very", "was", "were", "with",
+}
+
+# Ordered (pattern, pro_title, con_title) contextual feature taxonomy
+_FEATURE_ASPECT_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(r"\b(?:anc|noise\s+cancell\w*|ambient\s+mode|transparency\s+mode|isolation|wind\s+noise)\b", re.IGNORECASE),
+        "Active Noise Cancellation",
+        "Noise Cancellation Limits",
+    ),
+    (
+        re.compile(r"\b(?:hinge|headband|swivel|snapped|crack(?:ed|ing)?|creak(?:ing)?)\b", re.IGNORECASE),
+        "Solid Hinge & Frame",
+        "Hinge & Frame Fragility",
+    ),
+    (
+        re.compile(r"\b(?:mic(?:rophone)?|call\s+quality|voice\s+pickup|outdoor\s+calls?)\b", re.IGNORECASE),
+        "Clear Call Microphone",
+        "Call Microphone Quality",
+    ),
+    (
+        re.compile(r"\b(?:sound\s+quality|audio|bass|treble|soundstage|ldac|codec|eq|driver|speaker|dolby)\b", re.IGNORECASE),
+        "Rich Sound Quality",
+        "Audio Tuning & Clarity",
+    ),
+    (
+        re.compile(r"\b(?:fast\s+charg\w*|supervooc|warp\s+charge|charging\s+speed|charger\s+in\s+box|wireless\s+charg\w*)\b", re.IGNORECASE),
+        "Fast Charging Speed",
+        "Charging Speed & Heat",
+    ),
+    (
+        re.compile(r"\b(?:battery|sot|screen\s+on\s+time|standby|drain|mah|backup|endurance)\b", re.IGNORECASE),
+        "Long Battery Endurance",
+        "Battery Drain Concerns",
+    ),
+    (
+        re.compile(r"\b(?:overheat\w*|thermal\s+throttl\w*|throttl\w*|heating|runs?\s+hot|warm\s+under|temp(?:erature)?)\b", re.IGNORECASE),
+        "Controlled Thermals",
+        "Heating & Throttling",
+    ),
+    (
+        re.compile(r"\b(?:low\s+light|night\s+mode|camera|photo|video|portrait|zoom|ois|shutter|lens|autofocus|selfie)\b", re.IGNORECASE),
+        "Reliable Camera Output",
+        "Camera & Low-Light Limits",
+    ),
+    (
+        re.compile(r"\b(?:green\s+line|burn[- ]in|backlight\s+bleed|dead\s+pixel|amoled|oled|ltpo|display|screen|brightness|nits|120hz|refresh\s+rate|hdr)\b", re.IGNORECASE),
+        "Vivid High-Refresh Display",
+        "Display & Panel Issues",
+    ),
+    (
+        re.compile(r"\b(?:snapdragon|dimensity|ryzen|intel|processor|chipset|gaming|fps|gpu|tgp|performance|snappy|fluid|lag|stutter|slow)\b", re.IGNORECASE),
+        "Smooth Performance",
+        "Performance Lag & Stutter",
+    ),
+    (
+        re.compile(r"\b(?:bloatware|ads\s+in\s+ui|software|os\s+update|firmware|bug(?:gy|s)?|ui|smart\s+os|oxygenos|one\s*ui|hyperos|app\s+crash)\b", re.IGNORECASE),
+        "Clean Software Experience",
+        "Software Bugs & Bloatware",
+    ),
+    (
+        re.compile(r"\b(?:bluetooth|multipoint|wi-?fi|5g|network|signal|connectivity|disconnect|pairing|latency)\b", re.IGNORECASE),
+        "Stable Connectivity",
+        "Connectivity Dropouts",
+    ),
+    (
+        re.compile(r"\b(?:cooling|air\s+throw|cfm|tonnage|humid|compressor|honeycomb)\b", re.IGNORECASE),
+        "Effective Room Cooling",
+        "Limited Cooling Output",
+    ),
+    (
+        re.compile(r"\b(?:water\s+pump|pump|leak(?:age|ing|s)?|drain\s+plug|motor|vibration)\b", re.IGNORECASE),
+        "Reliable Motor & Pump",
+        "Pump & Leakage Risks",
+    ),
+    (
+        re.compile(r"\b(?:noisy|fan\s+noise|blower\s+noise|loud|quiet|silent|db\b)\b", re.IGNORECASE),
+        "Quiet Operation",
+        "High Operating Noise",
+    ),
+    (
+        re.compile(r"\b(?:sole|midsole|outsole|cushion\w*|arch\s+support|grip|traction|stitching|glue|peel\w*)\b", re.IGNORECASE),
+        "Cushioning & Sole Grip",
+        "Sole & Stitching Wear",
+    ),
+    (
+        re.compile(r"\b(?:comfort\w*|fit\b|sizing|true\s+to\s+size|narrow|tight|clamp\w*|heavy|bulky|lightweight|earpad|ergonomic)\b", re.IGNORECASE),
+        "All-Day Comfort & Fit",
+        "Fit & Comfort Issues",
+    ),
+    (
+        re.compile(r"\b(?:irritation|breakout\w*|acne|redness|rashes?|purging|allergic|stinging|burning|sensitive\s+skin|hair\s+fall)\b", re.IGNORECASE),
+        "Gentle Skin Tolerance",
+        "Irritation & Breakout Risk",
+    ),
+    (
+        re.compile(r"\b(?:white\s+cast|greasy|sticky|oily|absorbs?|texture|fragrance|scent|smell|matte|hydrat\w*|moistur\w*|glow|serum|spf)\b", re.IGNORECASE),
+        "Lightweight Formula Feel",
+        "Texture & Residue Issues",
+    ),
+    (
+        re.compile(r"\b(?:warranty|service\s+cent(?:er|re)|customer\s+support|rma|replacement|return\s+policy|spare\s+parts)\b", re.IGNORECASE),
+        "Dependable Brand Support",
+        "Service & Return Friction",
+    ),
+    (
+        re.compile(r"\b(?:build\s+quality|sturdy|durable|durability|flimsy|cheap\s+plastic|polycarbonate|plastic\s+back|metal|glass|scratch|finish)\b", re.IGNORECASE),
+        "Durable Build Quality",
+        "Build Material Concerns",
+    ),
+    (
+        re.compile(r"\b(?:value\s+for\s+money|bang\s+for\s+buck|worth\s+the\s+price|overpriced|expensive|price|budget|affordable)\b", re.IGNORECASE),
+        "Strong Value for Money",
+        "Price-to-Value Tradeoff",
+    ),
+)
+
+_CATEGORY_DEFAULT_TITLES: dict[str, tuple[str, str]] = {
+    "audio_wearable": ("Audio & Everyday Usability", "Audio & Durability Caveat"),
+    "smartphone_tablet": ("Everyday Phone Experience", "Hardware & Daily Caveat"),
+    "laptop_pc": ("Core System Performance", "System & Thermal Caveat"),
+    "cooling_appliance": ("Cooling & Daily Utility", "Cooling & Maintenance Caveat"),
+    "home_appliance": ("Everyday Appliance Utility", "Reliability & Service Caveat"),
+    "footwear_apparel": ("Wearability & Finish", "Fit & Durability Caveat"),
+    "beauty_personal_care": ("Formula & Skin Results", "Skin Compatibility Caveat"),
+    "camera_tv": ("Visual & Media Quality", "Panel & Feature Caveat"),
+    "general_goods": ("Practical Everyday Value", "Real-World Quality Caveat"),
+}
+
+
+def _infer_contextual_feature_title(
+    text: str,
+    category: str,
+    kind: str,
+    used_titles: set[str] | None = None,
+) -> str:
+    """Derive an accurate, contextual 2-4 word Title Case feature/issue name from detail text."""
+    is_pro = kind == "pro"
+    sample = re.sub(r"\s+", " ", (text or "").strip())
+    taken = used_titles if used_titles is not None else set()
+
+    for pattern, pro_title, con_title in _FEATURE_ASPECT_RULES:
+        if pattern.search(sample):
+            candidate = pro_title if is_pro else con_title
+            if candidate.lower() not in taken:
+                return candidate
+
+    pro_default, con_default = _CATEGORY_DEFAULT_TITLES.get(
+        category, _CATEGORY_DEFAULT_TITLES["general_goods"]
+    )
+    base = pro_default if is_pro else con_default
+    if base.lower() not in taken:
+        return base
+    return "Verified Owner Highlight" if is_pro else "Reported Owner Drawback"
+
+
+def _normalize_feature_title(
+    raw_title: str,
+    detail: str,
+    category: str,
+    kind: str,
+    used_titles: set[str],
+) -> str:
+    """Validate and clean a feature title, replacing conversational fragments with contextual names."""
+    cleaned = re.sub(r"\[S\d+\]", "", str(raw_title or "")).strip()
+    cleaned = re.sub(r"^[•\-*–—:\s]+", "", cleaned)
+    cleaned = re.sub(r"[.!?:;,\s]+$", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    words = cleaned.split()
+    needs_inference = (
+        len(cleaned) < 4
+        or len(words) < 2
+        or len(words) > 6
+        or "..." in cleaned
+        or "http" in cleaned.lower()
+        or bool(_BAD_TITLE_START_RE.search(cleaned))
+        or words[-1].lower().strip("-.,") in _DANGLING_TITLE_END_WORDS
+    )
+
+    if needs_inference:
+        title = _infer_contextual_feature_title(
+            f"{cleaned} {detail}", category, kind, used_titles
+        )
+    else:
+        # Preserve acronyms (ANC, AMOLED, 100W, 5G, HDR, USB-C) while applying crisp Title Case
+        styled: list[str] = []
+        minor_words = {"and", "or", "of", "for", "in", "on", "to", "with", "vs", "by", "at"}
+        for idx, w in enumerate(words):
+            if any(ch.isupper() for ch in w[1:]) or any(ch.isdigit() for ch in w):
+                styled.append(w)
+            elif idx > 0 and w.lower() in minor_words:
+                styled.append(w.lower())
+            else:
+                styled.append(w[:1].upper() + w[1:].lower())
+        title = " ".join(styled)
+
+    if title.lower() in used_titles:
+        alt = _infer_contextual_feature_title(detail, category, kind, used_titles)
+        if alt.lower() not in used_titles:
+            title = alt
+
+    used_titles.add(title.lower())
+    return title[:64]
+
+
+def _get_category_profile(category: str) -> dict[str, str]:
     if category in _CATEGORY_PROFILES:
         return _CATEGORY_PROFILES[category]
     if category == "sensitive_beauty":
@@ -418,7 +550,11 @@ def _build_source_registry(
             title=str(rev.get("title") or platform_label)[:120],
             excerpt=str(rev.get("text") or "")[:320],
             url=url,
-            author="Verified Buyer" if "Verified Purchase" in (rev.get("authenticity_reasons") or []) else "Store Reviewer",
+            author=(
+                "Verified Buyer"
+                if "Verified Purchase" in (rev.get("authenticity_reasons") or [])
+                else "Store Reviewer"
+            ),
             upvotes=int(rev.get("upvotes") or 0),
             authenticity_score=int(rev.get("authenticity_score") or 65),
             authenticity_tier=str(rev.get("authenticity_tier") or "Genuine"),  # type: ignore[arg-type]
@@ -436,14 +572,13 @@ def _resolve_citations(
     registry: dict[str, VerifiedSource],
     fallback_text: str = "",
 ) -> tuple[list[str], list[SourceCitation], str]:
-    """Deterministically resolve [S#] IDs to real clickable SourceCitations."""
+    """Deterministically resolve [S#] IDs to clickable SourceCitations."""
     ids: list[str] = []
     if isinstance(raw_ids, str):
         ids = re.findall(r"S\d+", raw_ids.upper())
     elif isinstance(raw_ids, list):
         for entry in raw_ids:
-            found = re.findall(r"S\d+", str(entry or "").upper())
-            for sid in found:
+            for sid in re.findall(r"S\d+", str(entry or "").upper()):
                 if sid not in ids:
                     ids.append(sid)
 
@@ -465,8 +600,6 @@ def _resolve_citations(
         if len(citations) >= 3:
             break
 
-    # If Gemini omitted source_ids, match the most topically overlapping verified source
-    # (preferring external Reddit/forum/cross-store threads over current-page reviews)
     if not citations and registry and fallback_text:
         q_tokens = set(re.findall(r"[a-z0-9]{3,}", fallback_text.lower()))
         best_src: VerifiedSource | None = None
@@ -476,7 +609,9 @@ def _resolve_citations(
             overlap = len(q_tokens & s_tokens)
             if overlap == 0:
                 continue
-            ext_bonus = 0.5 if "(on-page)" not in (src.community or "").lower() else 0.0
+            ext_bonus = 0.6 if src.platform == "reddit" else (
+                0.4 if "(on-page)" not in (src.community or "").lower() else 0.0
+            )
             sc = overlap + ext_bonus
             if sc > best_score:
                 best_score = sc
@@ -492,15 +627,14 @@ def _resolve_citations(
                 )
             ]
 
-    primary_url = citations[0].url if citations else ""
-    return valid_ids, citations, primary_url
+    return valid_ids, citations, (citations[0].url if citations else "")
 
 
 def _format_verified_sources_for_prompt(sources: list[VerifiedSource]) -> str:
     if not sources:
         return "None."
     lines: list[str] = []
-    for src in sources[:14]:
+    for src in sources[:16]:
         bits = [src.community or src.platform, f"t={src.authenticity_score}"]
         if src.account_age_days is not None:
             bits.append(f"acct={src.account_age_days}d")
@@ -523,12 +657,7 @@ def _build_store_comparisons(
     cheaper_note = ""
     best_savings = 0.0
 
-    # Include current page store ONLY if it has a verified star rating (1.0..5.0)
-    if (
-        req.url
-        and req.page_rating is not None
-        and 1.0 <= float(req.page_rating) <= 5.0
-    ):
+    if req.url and req.page_rating is not None and 1.0 <= float(req.page_rating) <= 5.0:
         url_low = req.url.lower()
         if "amazon.in" in url_low:
             cur_store = "Amazon.in (Current)"
@@ -551,7 +680,11 @@ def _build_store_comparisons(
                 price_display=f"₹{int(round(req.price_inr)):,}" if req.price_inr else "",
                 rating=round(float(req.page_rating), 1),
                 review_count=req.page_review_count,
-                trust_tier="Check Seller" if "amazon" in url_low or "flipkart" in url_low else "Verified Retailer",
+                trust_tier=(
+                    "Check Seller"
+                    if "amazon" in url_low or "flipkart" in url_low
+                    else "Verified Retailer"
+                ),
                 review_snippet="",
                 safety_note="Currently viewing",
                 url=req.url,
@@ -564,7 +697,6 @@ def _build_store_comparisons(
         if not store or not url.startswith("http"):
             continue
         rating_val = item.get("rating")
-        # Hide competing stores that do not have a verified star rating
         if not isinstance(rating_val, (int, float)) or not (1.0 <= float(rating_val) <= 5.0):
             continue
         p_val = item.get("price_inr")
@@ -572,12 +704,6 @@ def _build_store_comparisons(
         rev_cnt = item.get("review_count")
         snippet = str(item.get("snippet") or "").strip()[:160]
         is_marketplace = store.lower() in {"amazon.in", "amazon.com", "flipkart"}
-        trust_tier = "Check Seller" if is_marketplace else "Verified Retailer"
-        safety_note = (
-            "Verify authorized seller badge & return window"
-            if is_marketplace
-            else "Authorized retailer with brand warranty"
-        )
         offers.append(
             PriceOffer(
                 store_name=store,
@@ -585,9 +711,13 @@ def _build_store_comparisons(
                 price_display=p_disp or "",
                 rating=round(float(rating_val), 1),
                 review_count=int(rev_cnt) if isinstance(rev_cnt, int) and rev_cnt > 0 else None,
-                trust_tier=trust_tier,
+                trust_tier="Check Seller" if is_marketplace else "Verified Retailer",
                 review_snippet=snippet,
-                safety_note=safety_note,
+                safety_note=(
+                    "Verify authorized seller badge & return window"
+                    if is_marketplace
+                    else "Authorized retailer with brand warranty"
+                ),
                 url=url,
             )
         )
@@ -605,18 +735,15 @@ def _build_store_comparisons(
     if cheaper_note:
         return offers, cheaper_note
     if len(offers) > 1:
-        summary_bits = [f"{o.store_name.replace(' (Current)', '')} {o.rating:.1f}★" for o in offers[:3] if o.rating]
+        summary_bits = [
+            f"{o.store_name.replace(' (Current)', '')} {o.rating:.1f}★"
+            for o in offers[:3]
+            if o.rating
+        ]
         return offers, f"Verified ratings across {len(offers)} sellers: {' · '.join(summary_bits)}."
     if len(offers) == 1:
         return offers, "Only this store exposed a verified star rating for the exact model."
     return offers, "No competing stores exposed verified star ratings for this exact model."
-
-
-def _effective_priorities(req: AuditRequest) -> list[str]:
-    prios = [p.strip() for p in (req.user_priorities or []) if p and p.strip()]
-    if not prios and req.product_category != "simple_goods" and req.user_priority.strip():
-        prios = [req.user_priority.strip()]
-    return prios
 
 
 def _build_audit_prompt(
@@ -624,31 +751,24 @@ def _build_audit_prompt(
     sources: list[VerifiedSource],
     telemetry: Telemetry,
     seller_safety: SellerSafety,
-    explicit_claims: list[str] | None = None,
     store_offers: list[PriceOffer] | None = None,
+    alternative_hints: list[dict[str, Any]] | None = None,
 ) -> str:
     clean_title, clean_bullets = clean_listing_inputs(req.title, req.bullets)
     bullets_block = (
-        "\n".join(f"- {b}" for b in clean_bullets[:6])
+        "\n".join(f"- {b}" for b in clean_bullets[:8])
         if clean_bullets
         else f"- {clean_title}"
     )
     specs_lines = [
         f"- {str(s).strip()[:110]}" for s in (req.specs or [])[:8] if str(s).strip()
     ]
-    specs_block = ("\nSPECS & ADDITIONAL DETAILS:\n" + "\n".join(specs_lines)) if specs_lines else ""
+    specs_block = ("\nSPECS:\n" + "\n".join(specs_lines)) if specs_lines else ""
     desc_clean = re.sub(r"\s+", " ", (req.description or "").strip())[:240]
     desc_block = f"\nDESC: {desc_clean}" if desc_clean else ""
 
-    priorities = _effective_priorities(req)
-    prio_str = ", ".join(priorities[:3]) if priorities else "Best Value"
     price_str = f"₹{req.price_inr:,.0f}" if req.price_inr is not None else "?"
     rating_str = f"{req.page_rating}/5" if req.page_rating else "?"
-    concern_line = (
-        f" | Focus: {req.specific_query.strip()}"
-        if req.specific_query and req.specific_query.strip()
-        else ""
-    )
 
     stores_lines = [
         f"- {o.store_name}: {o.price_display or '?'}, {o.rating or '?'}/5"
@@ -656,28 +776,42 @@ def _build_audit_prompt(
     ]
     stores_block = ("\nSTORES:\n" + "\n".join(stores_lines)) if stores_lines else ""
 
+    hint_lines = [
+        f"- {h['product_name']} (mentioned in {h.get('community', 'discussions')})"
+        for h in (alternative_hints or [])[:5]
+        if h.get("product_name")
+    ]
+    hints_block = (
+        "\nCOMMUNITY-MENTIONED COMPETITORS:\n" + "\n".join(hint_lines)
+        if hint_lines
+        else ""
+    )
+
     resolved_category = detect_product_category(req.title, req.bullets, req.url)
     profile = _get_category_profile(resolved_category)
 
     return (
         f"PRODUCT ({resolved_category}): {clean_title}\n"
-        f"Price: {price_str} | Rating: {rating_str} | Priorities: {prio_str}{concern_line}\n"
+        f"Price: {price_str} | Rating: {rating_str}\n"
         f"Seller: {seller_safety.seller_name} (trust={seller_safety.trust_score}/100, risk={seller_safety.risk_level})\n"
-        f"CLAIMS:\n{bullets_block}{specs_block}{desc_block}{stores_block}\n"
-        f"SOURCES ({len(sources)} verified of {telemetry.scanned}):\n"
+        f"WEBSITE CLAIMS:\n{bullets_block}{specs_block}{desc_block}{stores_block}{hints_block}\n"
+        f"VERIFIED SOURCES ({len(sources)} verified of {telemetry.scanned} scanned):\n"
         f"{_format_verified_sources_for_prompt(sources)}\n\n"
-        "Return ONLY valid JSON (no fences):\n"
+        "Return ONLY valid JSON (no markdown fences):\n"
         '{"verdict":"BUY|CAUTION|SKIP","truth_score":0-100,"verdict_headline":"<=10 words",'
         '"live_briefing":"2 crisp spoken sentences (<=210 chars)","claims_summary":"<=14 words",'
-        '"pros":[{"title":"<=5 words","detail":"<=18 words","source_ids":["S1"]}],'
-        '"cons":[{"title":"<=5 words","detail":"<=18 words","severity":"high|medium|low","source_ids":["S2"]}],'
-        '"claim_markers":[{"exact_page_text":"VERBATIM from CLAIMS","status":"false|caveated|verified","reality_note":"<=18 words","source_ids":["S3"]}],'
+        '"pros":[{"title":"2-4 word Title Case feature name","detail":"<=18 words","source_ids":["S1"]}],'
+        '"cons":[{"title":"2-4 word Title Case issue name","detail":"<=18 words","severity":"high|medium|low","source_ids":["S2"]}],'
+        '"claim_markers":[{"exact_page_text":"VERBATIM from WEBSITE CLAIMS","status":"false|caveated|verified","reality_note":"<=18 words","source_ids":["S3"]}],'
         '"alternatives":[{"product_name":"Real Brand + Model","why_community_prefers_it":"<=18 words","reliability_note":"<=14 words durability/reliability advantage","reliability_score":0-100,"price_tier":"Cheaper|Similar|Higher","source_ids":["S4"]}],'
-        '"flagged_sources":{"S#":"ONLY include if a source looks promotional, astroturfed, or strongly disputed (<=12 words)"}}\n\n'
-        f"RULES: 1) Category focus: {profile['focus']}. {profile['forbid']} "
-        "2) Cite ONLY real [S#] IDs from SOURCES above (never invent IDs/URLs). "
-        "3) Give 3-4 pros, 3-4 cons, 3-4 claim_markers (verbatim exact_page_text), and 2-3 real Brand+Model alternatives in the same category (NEVER suggest the exact audited product itself): prioritize any good similar product mentioned across SOURCES (with its [S#] IDs), and if fewer than 2 are named in SOURCES, fill up to 2-3 with well-known reliable category peers using \"source_ids\":[]. "
-        "4) Leave flagged_sources as {} if all sources look genuine."
+        '"flagged_sources":{"S#":"ONLY include if a source looks promotional, bot-like, or disputed (<=12 words)"}}\n\n'
+        f"RULES:\n"
+        f"1) Category focus: {profile['focus']}. {profile['forbid']}\n"
+        "2) Feature Titles: Every pro/con `title` MUST be a clear, accurate 2-4 word Title Case aspect/feature noun phrase describing the exact product context (e.g., 'Active Noise Cancellation', '100W Fast Charging', 'Hinge Cracking Risk', 'Low-Light Camera Blur'). NEVER use sentence fragments, first-person words ('I bought...'), or generic labels ('Good Product').\n"
+        "3) Citations: Cite ONLY real [S#] IDs from VERIFIED SOURCES (prioritize Reddit, Quora, and forum sources when relevant; never invent IDs or URLs).\n"
+        "4) Coverage: Provide 3-4 pros, 3-4 cons, and 3-5 claim_markers with VERBATIM `exact_page_text` from WEBSITE CLAIMS.\n"
+        "5) Similar Products (REQUIRED): ALWAYS return 3 real Brand + Model alternatives in the exact same category & price bracket (NEVER return an empty list and NEVER suggest the audited product itself). Prioritize models named in VERIFIED SOURCES or COMMUNITY-MENTIONED COMPETITORS (with their [S#] IDs), and fill up to 3 total with well-known reliable same-category competitors using \"source_ids\":[].\n"
+        "6) Leave flagged_sources as {} if all sources look genuinely human."
     )
 
 
@@ -688,7 +822,6 @@ def _matches_current_product(alt_name: str, current_title: str) -> bool:
     cur_toks = set(re.findall(r"[a-z0-9]{2,}", current_title.lower()))
     if not alt_toks or not cur_toks:
         return False
-    # If every meaningful token of the suggested name is already inside the current product title, it's the same item
     return alt_toks.issubset(cur_toks)
 
 
@@ -696,11 +829,14 @@ def _match_alt_in_sources(
     alt_name: str,
     registry: dict[str, VerifiedSource],
 ) -> tuple[list[str], list[SourceCitation], str]:
-    """Strictly match an alternative model ONLY to sources whose text actually names it."""
-    tokens = [t for t in re.findall(r"[a-z0-9]{2,}", alt_name.lower()) if t not in {"the", "pro", "max", "plus", "ultra", "mini", "gen", "edition", "series", "wireless", "bluetooth", "headphones", "earbuds", "phone", "laptop"}]
+    """Match an alternative model strictly to sources whose text actually names it."""
+    skip = {
+        "the", "pro", "max", "plus", "ultra", "mini", "gen", "edition", "series",
+        "wireless", "bluetooth", "headphones", "earbuds", "phone", "laptop",
+    }
+    tokens = [t for t in re.findall(r"[a-z0-9]{2,}", alt_name.lower()) if t not in skip]
     if not tokens:
         return [], [], ""
-    # Require either exact phrase match or >=2 model/brand tokens (including any alphanumeric token)
     alnum_tokens = [t for t in tokens if any(c.isdigit() for c in t)]
     alt_low = alt_name.lower().strip()
 
@@ -713,7 +849,9 @@ def _match_alt_in_sources(
         hit = alt_low in hay
         if not hit:
             tok_hits = sum(1 for t in tokens if re.search(rf"\b{re.escape(t)}\b", hay))
-            alnum_hit = not alnum_tokens or any(re.search(rf"\b{re.escape(t)}\b", hay) for t in alnum_tokens)
+            alnum_hit = not alnum_tokens or any(
+                re.search(rf"\b{re.escape(t)}\b", hay) for t in alnum_tokens
+            )
             if alnum_hit and tok_hits >= min(2, len(tokens)):
                 hit = True
         if hit:
@@ -735,23 +873,18 @@ def _filter_and_resolve_alternatives(
     raw_alts: Any,
     registry: dict[str, VerifiedSource],
     current_title: str = "",
+    alternative_hints: list[dict[str, Any]] | None = None,
 ) -> list[AlternativeRecommendation]:
-    if not isinstance(raw_alts, list):
-        return []
     clean_alts: list[AlternativeRecommendation] = []
     seen_names: set[str] = set()
     tier_map = {"cheaper": "Cheaper", "similar": "Similar", "higher": "Higher"}
 
-    for item in raw_alts:
+    for item in (raw_alts if isinstance(raw_alts, list) else []):
         if not isinstance(item, dict):
             continue
         name = re.sub(r"\s+", " ", str(item.get("product_name") or "").strip())
-        reason = re.sub(
-            r"\s+", " ", str(item.get("why_community_prefers_it") or "").strip()
-        )
-        rel_note = re.sub(
-            r"\s+", " ", str(item.get("reliability_note") or "").strip()
-        )
+        reason = re.sub(r"\s+", " ", str(item.get("why_community_prefers_it") or "").strip())
+        rel_note = re.sub(r"\s+", " ", str(item.get("reliability_note") or "").strip())
         raw_rel_score = item.get("reliability_score")
         rel_score: int | None = None
         if raw_rel_score is not None:
@@ -775,7 +908,6 @@ def _filter_and_resolve_alternatives(
             continue
         seen_names.add(name_lower)
 
-        # Resolve explicit [S#] citations strictly; fall back ONLY if source text actually names this model
         sids, citations, primary_url = _resolve_citations(
             item.get("source_ids"), registry, fallback_text=""
         )
@@ -787,9 +919,9 @@ def _filter_and_resolve_alternatives(
             AlternativeRecommendation(
                 product_name=name[:80],
                 why_community_prefers_it=reason[:200]
-                or "Frequently recommended as a dependable alternative in this segment.",
+                or "Frequently compared as a dependable alternative in this category.",
                 reliability_note=rel_note[:160]
-                or "Strong long-term owner satisfaction and consistent build quality.",
+                or "Consistent long-term owner feedback and solid build quality.",
                 reliability_score=rel_score,
                 price_tier=tier,  # type: ignore[arg-type]
                 source_kind=source_kind,  # type: ignore[arg-type]
@@ -801,9 +933,95 @@ def _filter_and_resolve_alternatives(
         )
         if len(clean_alts) >= 4:
             break
-    # Sort User Mentioned alternatives before Reliable Peer picks
-    clean_alts.sort(key=lambda a: (0 if a.source_kind == "User Mentioned" else 1, -(a.reliability_score or 0)))
-    return clean_alts
+
+    # Top up from community-mined competitors (e.g. from Reddit/forum "vs" threads) if < 3
+    for hint in alternative_hints or []:
+        if len(clean_alts) >= 3:
+            break
+        h_name = re.sub(r"\s+", " ", str(hint.get("product_name") or "").strip())
+        if len(h_name) < 4:
+            continue
+        key = h_name.lower()
+        if key in seen_names or _matches_current_product(h_name, current_title):
+            continue
+        if any(phrase in key for phrase in _BANNED_ALT_PHRASES):
+            continue
+        seen_names.add(key)
+
+        sids, citations, primary_url = _match_alt_in_sources(h_name, registry)
+        hint_url = str(hint.get("source_url") or "").strip()
+        if not citations and hint_url.startswith("http"):
+            primary_url = hint_url
+            citations = [
+                SourceCitation(
+                    source_id="",
+                    label=str(hint.get("community") or "Discussion"),
+                    url=hint_url,
+                    platform="reddit" if "reddit.com" in hint_url else "forums",
+                )
+            ]
+        clean_alts.append(
+            AlternativeRecommendation(
+                product_name=h_name[:80],
+                why_community_prefers_it=f"Directly compared against this product by owners in {hint.get('community') or 'community discussions'}.",
+                reliability_note="Actively cross-shopped by real buyers in the same segment.",
+                reliability_score=78,
+                price_tier="Similar",
+                source_kind="User Mentioned" if citations else "Reliable Peer",
+                mention_count=max(1, int(hint.get("mention_count") or 1)),
+                source_url=primary_url,
+                source_ids=sids,
+                citations=citations,
+            )
+        )
+
+    clean_alts.sort(
+        key=lambda a: (0 if a.source_kind == "User Mentioned" else 1, -(a.reliability_score or 0))
+    )
+    return clean_alts[:4]
+
+
+async def _rescue_similar_products(
+    client: genai.Client,
+    req: AuditRequest,
+    resolved_category: str,
+    existing_names: set[str],
+    registry: dict[str, VerifiedSource],
+) -> list[AlternativeRecommendation]:
+    """Focused lightweight rescue call when main synthesis returned fewer than 2 alternatives."""
+    clean_title, _ = clean_listing_inputs(req.title, req.bullets)
+    price_str = f"₹{req.price_inr:,.0f}" if req.price_inr is not None else "similar price"
+    exclude_str = ", ".join(sorted(existing_names)) if existing_names else "none"
+    prompt = (
+        f"Product: {clean_title} (category: {resolved_category}, price: {price_str}).\n"
+        f"Already listed: {exclude_str}.\n"
+        "Return ONLY valid JSON with 3 real, well-known Brand + Model competing alternatives "
+        "in the exact same product category and price range (never include the product itself):\n"
+        '{"alternatives":[{"product_name":"Brand Model","why_community_prefers_it":"<=16 words",'
+        '"reliability_note":"<=12 words","reliability_score":75,"price_tier":"Cheaper|Similar|Higher"}]}'
+    )
+    try:
+        resp = await _generate_with_model_fallback(
+            client=client,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.2,
+                max_output_tokens=600,
+            ),
+        )
+        raw_text = _extract_non_thought_text(resp)
+        if not raw_text:
+            return []
+        parsed = _extract_json_object(raw_text)
+        return _filter_and_resolve_alternatives(
+            parsed.get("alternatives"),
+            registry,
+            current_title=req.title,
+        )
+    except Exception as exc:
+        logger.debug("Similar-products rescue call failed: %s", exc)
+        return []
 
 
 _PRO_SIGNAL_RE = re.compile(
@@ -812,22 +1030,27 @@ _PRO_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 _CON_SIGNAL_RE = re.compile(
-    r"\b(?:issue|issues|problem|problems|broke|broken|crack|cracking|creak|drain|heat|"
-    r"heating|hot|noise|noisy|loud|poor|weak|bad|worst|disappoint|lag|slow|short|"
-    r"height|small|tight|uncomfortable|return|refund|defect|faulty|fail|failed|complaint|flimsy|cheap)\b",
+    r"\b(?:issue|issues|problem|problems|broke|broken|crack\w*|creak\w*|snapped|peel\w*|"
+    r"drain\w*|heat\w*|overheat\w*|throttl\w*|hot|noisy|fan\s+noise|blower\s+noise|wind\s+noise|"
+    r"loud|poor|weak|bad|worst|mediocre|disappoint\w*|lag\w*|stutter\w*|slow|short|tight|"
+    r"uncomfortable|return\w*|refund|defect\w*|faulty|fail\w*|complaint\w*|flimsy|cheap|"
+    r"leak\w*|irritat\w*|breakout\w*|bloatware|buggy|disconnect\w*)\b",
     re.IGNORECASE,
 )
 
 
 def _synthesize_fallback_pros_cons(
     ordered_sources: list[VerifiedSource],
+    category: str = "general_goods",
     seller_safety: SellerSafety | None = None,
 ) -> tuple[list[CitedPoint], list[CitedPoint]]:
-    """Deterministically extract cited Pros and Cons from verified sources when LLM returns none."""
+    """Deterministically extract cited Pros and Cons with accurate contextual feature titles."""
     pros: list[CitedPoint] = []
     cons: list[CitedPoint] = []
     used_pro_ids: set[str] = set()
     used_con_ids: set[str] = set()
+    used_pro_titles: set[str] = set()
+    used_con_titles: set[str] = set()
 
     for src in ordered_sources:
         text = re.sub(r"\s+", " ", (src.excerpt or src.title or "").strip())
@@ -839,7 +1062,6 @@ def _synthesize_fallback_pros_cons(
             url=src.url,
             platform=src.platform,
         )
-        # Pick best sentence matching positive or negative owner signal
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip()) >= 18]
         if not sentences:
             sentences = [text]
@@ -848,9 +1070,13 @@ def _synthesize_fallback_pros_cons(
             con_sent = next((s for s in sentences if _CON_SIGNAL_RE.search(s)), "")
             if con_sent:
                 used_con_ids.add(src.source_id)
+                con_title = _infer_contextual_feature_title(
+                    con_sent, category, "con", used_con_titles
+                )
+                used_con_titles.add(con_title.lower())
                 cons.append(
                     CitedPoint(
-                        title=_clamp_words(con_sent, 5),
+                        title=con_title,
                         detail=_clamp_chars(con_sent, 150),
                         severity="medium",
                         source_ids=[src.source_id],
@@ -863,13 +1089,17 @@ def _synthesize_fallback_pros_cons(
                 (s for s in sentences if _PRO_SIGNAL_RE.search(s) and not _CON_SIGNAL_RE.search(s)),
                 "",
             )
-            if not pro_sent and _PRO_SIGNAL_RE.search(text):
-                pro_sent = sentences[0]
+            if not pro_sent:
+                pro_sent = next((s for s in sentences if _PRO_SIGNAL_RE.search(s)), "")
             if pro_sent:
                 used_pro_ids.add(src.source_id)
+                pro_title = _infer_contextual_feature_title(
+                    pro_sent, category, "pro", used_pro_titles
+                )
+                used_pro_titles.add(pro_title.lower())
                 pros.append(
                     CitedPoint(
-                        title=_clamp_words(pro_sent, 5),
+                        title=pro_title,
                         detail=_clamp_chars(pro_sent, 150),
                         severity="low",
                         source_ids=[src.source_id],
@@ -877,14 +1107,14 @@ def _synthesize_fallback_pros_cons(
                     )
                 )
 
-    # Backfill from top sources or seller warnings if still empty
     if not pros and ordered_sources:
         top_src = ordered_sources[0]
         if top_src.url and (top_src.excerpt or top_src.title):
             txt = re.sub(r"\s+", " ", (top_src.excerpt or top_src.title).strip())
+            pro_title = _infer_contextual_feature_title(txt, category, "pro", used_pro_titles)
             pros.append(
                 CitedPoint(
-                    title=_clamp_words(txt, 5),
+                    title=pro_title,
                     detail=_clamp_chars(txt, 150),
                     severity="low",
                     source_ids=[top_src.source_id],
@@ -898,11 +1128,12 @@ def _synthesize_fallback_pros_cons(
                     ],
                 )
             )
+
     if not cons and seller_safety and seller_safety.warnings:
         for w in seller_safety.warnings[:2]:
             cons.append(
                 CitedPoint(
-                    title="Seller & Policy Caution",
+                    title="Seller & Return Policy",
                     detail=_clamp_chars(w, 150),
                     severity="medium",
                     source_ids=[],
@@ -917,19 +1148,23 @@ def _parse_cited_points(
     raw_items: Any,
     registry: dict[str, VerifiedSource],
     *,
+    category: str,
+    kind: str,
     default_sev: str = "medium",
 ) -> list[CitedPoint]:
     if not isinstance(raw_items, list):
         return []
     out: list[CitedPoint] = []
+    used_titles: set[str] = set()
+
     for item in raw_items[:5]:
         if isinstance(item, str) and item.strip():
-            title = _clamp_words(item.strip(), 6)
+            raw_title = ""
             detail = item.strip()[:220]
             raw_ids: Any = []
             sev = default_sev
         elif isinstance(item, dict):
-            raw_title = (
+            raw_title = str(
                 item.get("title")
                 or item.get("feature")
                 or item.get("issue")
@@ -937,30 +1172,36 @@ def _parse_cited_points(
                 or item.get("point")
                 or ""
             )
-            raw_detail = (
-                item.get("detail")
-                or item.get("summary")
-                or item.get("description")
-                or item.get("text")
-                or ""
-            )
-            title = re.sub(r"\s+", " ", str(raw_title).strip())[:80]
-            detail = re.sub(r"\s+", " ", str(raw_detail).strip())[:240]
+            detail = re.sub(
+                r"\s+",
+                " ",
+                str(
+                    item.get("detail")
+                    or item.get("summary")
+                    or item.get("description")
+                    or item.get("text")
+                    or ""
+                ).strip(),
+            )[:240]
             raw_ids = item.get("source_ids") or item.get("sources")
             raw_sev = str(item.get("severity") or default_sev).strip().lower()
             sev = raw_sev if raw_sev in {"high", "medium", "low"} else default_sev
         else:
             continue
 
-        if not title and not detail:
+        if not raw_title.strip() and not detail:
             continue
+
+        clean_title = _normalize_feature_title(
+            raw_title, detail or raw_title, category, kind, used_titles
+        )
         sids, citations, _ = _resolve_citations(
-            raw_ids, registry, fallback_text=f"{title} {detail}"
+            raw_ids, registry, fallback_text=f"{clean_title} {detail}"
         )
         out.append(
             CitedPoint(
-                title=title or _clamp_words(detail, 5),
-                detail=detail or title,
+                title=clean_title,
+                detail=detail or clean_title,
                 severity=sev,  # type: ignore[arg-type]
                 source_ids=sids,
                 citations=citations,
@@ -973,8 +1214,11 @@ def _normalize_audit_dict(
     raw: dict[str, Any],
     registry: dict[str, VerifiedSource],
     ordered_sources: list[VerifiedSource],
+    *,
+    category: str,
     current_title: str = "",
     seller_safety: SellerSafety | None = None,
+    alternative_hints: list[dict[str, Any]] | None = None,
 ) -> AuditResponse:
     raw_score = raw.get("truth_score", 65)
     try:
@@ -989,13 +1233,23 @@ def _normalize_audit_dict(
         verdict = raw_verdict
 
     pros = _parse_cited_points(
-        raw.get("pros") or raw.get("main_features_appreciated"), registry, default_sev="low"
+        raw.get("pros") or raw.get("main_features_appreciated"),
+        registry,
+        category=category,
+        kind="pro",
+        default_sev="low",
     )
     cons = _parse_cited_points(
-        raw.get("cons") or raw.get("main_complaints"), registry, default_sev="medium"
+        raw.get("cons") or raw.get("main_complaints"),
+        registry,
+        category=category,
+        kind="con",
+        default_sev="medium",
     )
     if not pros or not cons:
-        fb_pros, fb_cons = _synthesize_fallback_pros_cons(ordered_sources, seller_safety)
+        fb_pros, fb_cons = _synthesize_fallback_pros_cons(
+            ordered_sources, category=category, seller_safety=seller_safety
+        )
         if not pros:
             pros = fb_pros
         if not cons:
@@ -1030,7 +1284,6 @@ def _normalize_audit_dict(
             )
         )
 
-    # Merge LLM flagged_sources (or legacy source_authenticity_notes) onto VerifiedSource items
     llm_notes = raw.get("flagged_sources") or raw.get("source_authenticity_notes")
     updated_sources: list[VerifiedSource] = []
     for src in ordered_sources:
@@ -1052,6 +1305,13 @@ def _normalize_audit_dict(
     )
     claims_summary = _clamp_words(str(raw.get("claims_summary") or ""), 18)
 
+    alternatives = _filter_and_resolve_alternatives(
+        raw.get("alternatives"),
+        registry,
+        current_title=current_title,
+        alternative_hints=alternative_hints,
+    )
+
     return AuditResponse.model_validate(
         {
             "verdict": verdict,
@@ -1062,12 +1322,8 @@ def _normalize_audit_dict(
             "pros": pros,
             "cons": cons,
             "claim_markers": markers,
-            "alternatives": _filter_and_resolve_alternatives(
-                raw.get("alternatives"), registry, current_title=current_title
-            ),
+            "alternatives": alternatives,
             "verified_sources": updated_sources,
-            "failure_radar": [],
-            "unboxing_checklist": [],
             "audio_summary": briefing,
             "cached": False,
         }
@@ -1083,6 +1339,7 @@ def _build_fallback_audit(
     source_breakdown: SourceBreakdown,
     store_offers: list[PriceOffer],
     price_verdict: str,
+    alternative_hints: list[dict[str, Any]] | None = None,
 ) -> AuditResponse:
     """Return a clean, populated deterministic AuditResponse if Gemini is unavailable."""
     clean_title, clean_bullets = clean_listing_inputs(req.title, req.bullets)
@@ -1118,8 +1375,12 @@ def _build_fallback_audit(
         220,
     )
     resolved_category = detect_product_category(req.title, req.bullets, req.url)
-    profile = _get_category_profile(resolved_category)
-    fb_pros, fb_cons = _synthesize_fallback_pros_cons(ordered_sources, seller_safety)
+    fb_pros, fb_cons = _synthesize_fallback_pros_cons(
+        ordered_sources, category=resolved_category, seller_safety=seller_safety
+    )
+    fb_alts = _filter_and_resolve_alternatives(
+        [], registry, current_title=req.title, alternative_hints=alternative_hints
+    )
 
     fallback = AuditResponse(
         verdict="CAUTION",
@@ -1134,14 +1395,12 @@ def _build_fallback_audit(
         cons=fb_cons,
         claim_markers=claim_markers,
         seller_safety=seller_safety,
-        alternatives=[],
+        alternatives=fb_alts,
         price_comparison=store_offers,
         store_comparisons=store_offers,
         price_safety_verdict=price_verdict,
         verified_sources=ordered_sources,
         source_breakdown=source_breakdown,
-        failure_radar=list(profile["fallback_radar"]),
-        unboxing_checklist=list(profile["fallback_checklist"]),
         audio_summary=live_briefing,
         cached=False,
     )
@@ -1154,7 +1413,7 @@ async def _generate_audit_json_with_fallback(
     contents: str,
     config: types.GenerateContentConfig,
 ) -> dict[str, Any]:
-    """Call Gemini models in priority order and retry next model if HTTP fails OR JSON is malformed."""
+    """Call Gemini models in priority order and retry next model if HTTP fails or JSON is invalid."""
     global _WORKING_GEMINI_MODEL
 
     ordered: list[str] = []
@@ -1195,11 +1454,11 @@ async def synthesize_audit(
     telemetry: Telemetry,
     seller_safety: SellerSafety,
     source_breakdown: SourceBreakdown | None = None,
-    explicit_claims: list[str] | None = None,
     trusted_store_prices: list[dict[str, Any]] | None = None,
     store_reviews: list[dict[str, Any]] | None = None,
+    alternative_hints: list[dict[str, Any]] | None = None,
 ) -> AuditResponse:
-    """Synthesize a rich, strictly source-cited AuditResponse via Gemini."""
+    """Synthesize a source-cited AuditResponse via Gemini with contextual titles & similar products."""
     breakdown = source_breakdown or SourceBreakdown()
     if store_reviews:
         breakdown = breakdown.model_copy(update={"stores": len(store_reviews)})
@@ -1221,6 +1480,7 @@ async def synthesize_audit(
             breakdown,
             store_offers,
             price_verdict,
+            alternative_hints=alternative_hints,
         )
 
     prompt = _build_audit_prompt(
@@ -1228,8 +1488,8 @@ async def synthesize_audit(
         sources=ordered_sources,
         telemetry=telemetry,
         seller_safety=seller_safety,
-        explicit_claims=explicit_claims,
         store_offers=store_offers,
+        alternative_hints=alternative_hints,
     )
 
     config = types.GenerateContentConfig(
@@ -1239,8 +1499,8 @@ async def synthesize_audit(
         max_output_tokens=_MAX_OUTPUT_TOKENS,
     )
 
+    client = genai.Client(api_key=api_key)
     try:
-        client = genai.Client(api_key=api_key)
         raw_dict = await _generate_audit_json_with_fallback(
             client=client,
             contents=prompt,
@@ -1250,8 +1510,10 @@ async def synthesize_audit(
             raw_dict,
             registry,
             ordered_sources,
+            category=resolved_category,
             current_title=effective_req.title,
             seller_safety=seller_safety,
+            alternative_hints=alternative_hints,
         )
     except Exception as exc:
         traceback.print_exc()
@@ -1265,7 +1527,22 @@ async def synthesize_audit(
             breakdown,
             store_offers,
             price_verdict,
+            alternative_hints=alternative_hints,
         )
+
+    # Guarantee Similar Products are populated even if primary JSON returned < 2 alternatives
+    final_alts = list(audit.alternatives)
+    if len(final_alts) < 2:
+        existing_names = {a.product_name.lower() for a in final_alts}
+        rescued = await _rescue_similar_products(
+            client, effective_req, resolved_category, existing_names, registry
+        )
+        for alt in rescued:
+            if alt.product_name.lower() not in existing_names:
+                existing_names.add(alt.product_name.lower())
+                final_alts.append(alt)
+            if len(final_alts) >= 3:
+                break
 
     unified_briefing = _clean_briefing_text(
         (audit.live_briefing or "").strip()
@@ -1281,6 +1558,7 @@ async def synthesize_audit(
             ),
             "claims_summary": _clamp_words(audit.claims_summary, 18),
             "live_briefing": unified_briefing,
+            "alternatives": final_alts[:4],
             "price_comparison": store_offers,
             "store_comparisons": store_offers,
             "price_safety_verdict": price_verdict,
@@ -1295,15 +1573,12 @@ async def synthesize_audit(
     return result
 
 
-analyze_product = synthesize_audit
-
-
 # =========================================================================
 # Grounded Follow-up Chat (Uses ALL scraped discussions, reviews & comparisons)
 # =========================================================================
 _CHAT_SYSTEM_INSTRUCTION = (
     "You are GroundTruth Copilot, a sharp consumer advocate answering a shopper's question "
-    "strictly using the scraped Reddit/forum discussions, cross-store reviews, ratings, "
+    "strictly using the scraped Reddit/Quora/forum discussions, cross-store reviews, ratings, "
     "seller safety checks, and listing specs provided. Reply in clear, conversational plain "
     "text (no markdown, no raw URLs, no bullet lists) in 2-3 direct sentences (<=320 chars). "
     "If you reference a finding from a source, mention the community naturally (e.g., 'Reddit owners report...')."
@@ -1537,7 +1812,6 @@ async def generate_voice_audio(text: str, language: str = "en") -> bytes:
     if not clean_text:
         raise ValueError("Cannot generate audio from empty text.")
 
-    # Normalize currency and acronyms for natural pronunciation
     spoken_text = re.sub(r"₹\s*([0-9][0-9,]*(?:\.[0-9]+)?)", r"\1 rupees", clean_text)
     spoken_text = spoken_text.replace("₹", "rupees ")
     spoken_text = re.sub(
@@ -1574,7 +1848,6 @@ async def generate_voice_audio(text: str, language: str = "en") -> bytes:
             logger.warning(
                 "ElevenLabs TTS attempt failed with voice_id=%s: %s", voice_id, exc
             )
-            # If the error is clearly an auth/quota error (401/402), don't mask it
             err_lower = str(exc).lower()
             if "401" in err_lower or "invalid_api_key" in err_lower or "quota_exceeded" in err_lower:
                 break

@@ -202,7 +202,7 @@
     return port;
   }
 
-  function callBackgroundOnce(type, payload, timeoutMs = 48000) {
+  function callBackgroundOnce(type, payload, timeoutMs = 56000) {
     return new Promise((resolve, reject) => {
       let port;
       try {
@@ -956,9 +956,10 @@
     const sb = sourceBreakdown || {};
     const parts = [];
     if (sb.reddit) parts.push(`Reddit: ${sb.reddit}`);
+    if (sb.quora) parts.push(`Quora: ${sb.quora}`);
+    if (sb.forums || sb.exa) parts.push(`Forums: ${sb.forums || sb.exa}`);
     if (sb.hackernews) parts.push(`HN: ${sb.hackernews}`);
     if (sb.stackexchange) parts.push(`StackExchange: ${sb.stackexchange}`);
-    if (sb.exa) parts.push(`Forums/Web: ${sb.exa}`);
     if (sb.stores) parts.push(`Store Reviews: ${sb.stores}`);
     el.sourceBreakdownMeta.textContent =
       parts.length > 0 ? parts.join(" · ") : "Verified genuine owner sources";
@@ -1002,7 +1003,7 @@
       reasons.forEach((r) => {
         const chip = document.createElement("span");
         const isWarn = /new account|low karma|disputed|single-sub|hype|downvoted/i.test(r);
-        const isGood = /yr account|karma|agreeing|long-term|verified purchase|upvotes/i.test(r);
+        const isGood = /yr account|mo account|karma|active in|agreeing|replies|long-term|verified purchase|upvotes/i.test(r);
         chip.className = isWarn
           ? "signal-chip signal-chip-warn"
           : isGood
@@ -1395,10 +1396,7 @@
     try {
       const response = await callBackground("RUN_AUDIT", {
         backendUrl,
-        userPriorities: [],
-        userPriority: "Best Value",
         productCategory: currentCategory,
-        specificQuery: "",
       });
 
       if (!response || !response.ok) {

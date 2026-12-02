@@ -1,14 +1,26 @@
 const DEFAULT_BACKEND_URL = "http://127.0.0.1:8000";
 
+const VALID_CATEGORIES = new Set([
+  "cooling_appliance",
+  "home_appliance",
+  "footwear_apparel",
+  "beauty_personal_care",
+  "laptop_pc",
+  "smartphone_tablet",
+  "audio_wearable",
+  "camera_tv",
+  "general_goods",
+]);
+
 function safePost(port, payload) {
   try {
     port.postMessage(payload);
   } catch (_err) {
-    // Port was closed by tab navigation/unload.
+    // Port was closed by panel close or navigation.
   }
 }
 
-// Primary MV3 Port Bridge
+// MV3 Port Bridge (Side Panel <-> Service Worker <-> Content Script)
 chrome.runtime.onConnect.addListener((port) => {
   if (!port || port.name !== "groundtruth") {
     return;
@@ -20,170 +32,6 @@ chrome.runtime.onConnect.addListener((port) => {
     const payload = (msg && msg.payload) || {};
 
     try {
-      if (type === "GROUNDTRUTH_AUDIT") {
-        const backendUrl = await getBackendUrl(msg.backendUrl);
-        const res = await fetchWithTimeout(
-          `${backendUrl}/audit`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          },
-          45000
-        );
-        const json = await safeParseJson(res);
-        const tabMuted = Boolean(
-          port.sender &&
-            port.sender.tab &&
-            port.sender.tab.mutedInfo &&
-            port.sender.tab.mutedInfo.muted
-        );
-
-        if (res.ok) {
-          const latestAudit = {
-            audit: json,
-            product: payload,
-            tabUrl:
-              (port.sender && port.sender.tab && port.sender.tab.url) ||
-              payload.url ||
-              "",
-            tabMuted,
-            highlightedCount: 0,
-            timestamp: Date.now(),
-          };
-          chrome.storage.local
-            .set({
-              latestAudit,
-              auditStatus: {
-                state: "done",
-                tabUrl: latestAudit.tabUrl,
-                updatedAt: Date.now(),
-              },
-            })
-            .catch(() => {});
-        }
-
-        safePost(port, {
-          reqId,
-          ok: res.ok,
-          status: res.status,
-          data: json,
-          audit: res.ok ? json : null,
-          tabMuted,
-          error: res.ok ? "" : String((json && json.detail) || `HTTP ${res.status}`),
-        });
-        return;
-      }
-
-      if (type === "GROUNDTRUTH_CHAT") {
-        const backendUrl = await getBackendUrl(msg.backendUrl);
-        const rawPrice = payload.price_inr;
-        const parsedPrice =
-          rawPrice !== null &&
-          rawPrice !== undefined &&
-          rawPrice !== "" &&
-          Number.isFinite(Number(rawPrice)) &&
-          Number(rawPrice) > 0
-            ? Number(rawPrice)
-            : null;
-
-        const cleanPayload = {
-          url: String(
-            payload.url ||
-              (port.sender && port.sender.tab && port.sender.tab.url) ||
-              ""
-          ),
-          product_title: String(payload.product_title || ""),
-          bullets: Array.isArray(payload.bullets)
-            ? payload.bullets.map((b) => String(b)).filter(Boolean).slice(0, 10)
-            : [],
-          price_inr: parsedPrice,
-          user_query: String(payload.user_query || ""),
-          distilled_keywords: Array.isArray(payload.distilled_keywords)
-            ? payload.distilled_keywords.map((k) => String(k)).filter(Boolean)
-            : [],
-          product_category: String(payload.product_category || "general_goods"),
-        };
-
-        const res = await fetchWithTimeout(
-          `${backendUrl}/chat`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(cleanPayload),
-          },
-          20000
-        );
-        const json = await safeParseJson(res);
-        safePost(port, {
-          reqId,
-          ok: res.ok,
-          status: res.status,
-          data: json,
-          reply: String((json && json.reply) || ""),
-          citations: Array.isArray(json && json.citations) ? json.citations : [],
-          used_escalation: Boolean(json && json.used_escalation),
-          error: res.ok ? "" : String((json && json.detail) || `HTTP ${res.status}`),
-        });
-        return;
-      }
-
-      if (type === "GROUNDTRUTH_AUDIO") {
-        const backendUrl = await getBackendUrl(msg.backendUrl);
-        const text = String(payload.text || "").trim();
-        if (!text) {
-          safePost(port, {
-            reqId,
-            ok: false,
-            error: "No text provided for audio synthesis.",
-          });
-          return;
-        }
-        const language = String(payload.language || "en").trim() || "en";
-
-        const res = await fetchWithTimeout(
-          `${backendUrl}/audio`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ text, language }),
-          },
-          20000
-        );
-
-        if (!res.ok) {
-          const errJson = await safeParseJson(res);
-          safePost(port, {
-            reqId,
-            ok: false,
-            status: res.status,
-            error: String((errJson && errJson.detail) || `HTTP ${res.status}`),
-          });
-          return;
-        }
-
-        const buffer = await res.arrayBuffer();
-        if (!buffer || buffer.byteLength === 0) {
-          safePost(port, {
-            reqId,
-            ok: false,
-            error: "Backend returned an empty audio stream.",
-          });
-          return;
-        }
-
-        const base64 = arrayBufferToBase64(buffer);
-        safePost(port, {
-          reqId,
-          ok: true,
-          audioDataUrl: `data:audio/mpeg;base64,${base64}`,
-          audioBase64: base64,
-          mimeType: "audio/mpeg",
-          error: "",
-        });
-        return;
-      }
-
       if (type === "RUN_AUDIT") {
         const result = await handleRunAudit(payload);
         safePost(port, { reqId, ok: true, ...result });
@@ -197,12 +45,8 @@ chrome.runtime.onConnect.addListener((port) => {
       }
 
       if (type === "SCROLL_TO_CLAIM") {
-        const tabs = await chrome.tabs.query({
-          active: true,
-          lastFocusedWindow: true,
-        });
-        const activeTab = tabs[0];
-        if (!activeTab || typeof activeTab.id !== "number") {
+        const activeTab = await getActiveTab();
+        if (!activeTab) {
           safePost(port, { reqId, ok: false, error: "No active tab." });
           return;
         }
@@ -216,12 +60,8 @@ chrome.runtime.onConnect.addListener((port) => {
       }
 
       if (type === "TOGGLE_HIGHLIGHTS") {
-        const tabs = await chrome.tabs.query({
-          active: true,
-          lastFocusedWindow: true,
-        });
-        const activeTab = tabs[0];
-        if (!activeTab || typeof activeTab.id !== "number") {
+        const activeTab = await getActiveTab();
+        if (!activeTab) {
           safePost(port, { reqId, ok: false, error: "No active tab." });
           return;
         }
@@ -248,18 +88,9 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-// Minimal synchronous onMessage listener for opening mic permission or external URLs safely
+// Synchronous onMessage listener for safely opening cited discussion URLs from content overlays
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   const type = msg && (msg.type || msg.action);
-  if (type === "GROUNDTRUTH_OPEN_MIC_PERMISSION") {
-    try {
-      chrome.tabs.create({ url: chrome.runtime.getURL("permission.html") });
-      sendResponse({ ok: true });
-    } catch (err) {
-      sendResponse({ ok: false, error: String(err) });
-    }
-    return false;
-  }
   if (type === "GROUNDTRUTH_OPEN_URL" && msg.url && /^https?:\/\//i.test(msg.url)) {
     try {
       chrome.tabs.create({ url: String(msg.url) });
@@ -329,9 +160,14 @@ async function getBackendUrl(overrideUrl) {
   }
 }
 
+async function getActiveTab() {
+  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const tab = tabs && tabs[0];
+  return tab && typeof tab.id === "number" ? tab : null;
+}
+
 function isSupportedPageUrl(url) {
-  if (!url) return false;
-  return /^(https?|file):\/\//i.test(url);
+  return Boolean(url && /^(https?|file):\/\//i.test(url));
 }
 
 async function fetchWithTimeout(url, options, timeoutMs) {
@@ -365,7 +201,7 @@ async function sendTabMessageWithInjection(tabId, payload) {
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
-        files: ["voice_live.js", "content.js"],
+        files: ["content.js"],
       });
       return await chrome.tabs.sendMessage(tabId, payload);
     } catch (_injectError) {
@@ -374,27 +210,10 @@ async function sendTabMessageWithInjection(tabId, payload) {
   }
 }
 
-function arrayBufferToBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 8192;
-  const chunks = [];
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const end = Math.min(i + chunkSize, bytes.length);
-    let part = "";
-    for (let j = i; j < end; j += 1) {
-      part += String.fromCharCode(bytes[j]);
-    }
-    chunks.push(part);
-  }
-  return btoa(chunks.join(""));
-}
-
 async function handleRunAudit(msg) {
   const backendUrl = await getBackendUrl(msg.backendUrl);
-
-  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const activeTab = tabs[0];
-  if (!activeTab || typeof activeTab.id !== "number") {
+  const activeTab = await getActiveTab();
+  if (!activeTab) {
     throw new Error("No active browser tab found to audit.");
   }
   if (!isSupportedPageUrl(activeTab.url)) {
@@ -402,8 +221,6 @@ async function handleRunAudit(msg) {
       "Cannot audit internal browser pages. Open a product webpage or demo_page.html first."
     );
   }
-
-  const tabMuted = Boolean(activeTab.mutedInfo && activeTab.mutedInfo.muted);
 
   await chrome.storage.local.set({
     auditStatus: { state: "loading", tabUrl: activeTab.url, updatedAt: Date.now() },
@@ -435,38 +252,11 @@ async function handleRunAudit(msg) {
   }
 
   const extracted = extractionResponse.data;
-  const VALID_CATEGORIES = new Set([
-    "cooling_appliance",
-    "home_appliance",
-    "footwear_apparel",
-    "beauty_personal_care",
-    "laptop_pc",
-    "smartphone_tablet",
-    "audio_wearable",
-    "camera_tv",
-    "general_goods",
-  ]);
   const productCategory = VALID_CATEGORIES.has(extracted.product_category)
     ? extracted.product_category
     : VALID_CATEGORIES.has(msg.productCategory)
     ? msg.productCategory
     : "general_goods";
-
-  const incomingPriorities = Array.isArray(msg.userPriorities)
-    ? msg.userPriorities.map((p) => String(p || "").trim()).filter(Boolean)
-    : [];
-  const hasChipPriorities = productCategory !== "beauty_personal_care";
-  const userPriorities = hasChipPriorities ? incomingPriorities : [];
-  const userPriority =
-    userPriorities[0] ||
-    (hasChipPriorities
-      ? String(msg.userPriority || "Best Value").trim() || "Best Value"
-      : "");
-
-  const specificQuery =
-    productCategory === "beauty_personal_care"
-      ? String(msg.specificQuery || "").trim()
-      : "";
 
   const rawPrice = extracted.price_inr;
   const parsedPrice =
@@ -477,8 +267,6 @@ async function handleRunAudit(msg) {
     Number(rawPrice) > 0
       ? Number(rawPrice)
       : null;
-
-  await chrome.storage.local.set({ userPriorities });
 
   const auditRequest = {
     url: String(extracted.url || activeTab.url || ""),
@@ -505,11 +293,8 @@ async function handleRunAudit(msg) {
       ? extracted.seller_badges.map((b) => String(b)).filter(Boolean).slice(0, 4)
       : [],
     return_policy: String(extracted.return_policy || ""),
-    user_priority: userPriority || "Best Value",
-    user_priorities: userPriorities,
     price_inr: parsedPrice,
     product_category: productCategory,
-    specific_query: specificQuery,
   };
 
   if (!auditRequest.title.trim()) {
@@ -529,7 +314,7 @@ async function handleRunAudit(msg) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(auditRequest),
       },
-      45000
+      52000
     );
   } catch (netErr) {
     const errMsg = `Could not reach backend at ${backendUrl}/audit (${
@@ -567,7 +352,6 @@ async function handleRunAudit(msg) {
     audit: auditResponse,
     product: auditRequest,
     tabUrl: activeTab.url,
-    tabMuted,
     highlightedCount,
     timestamp: Date.now(),
   };
@@ -581,14 +365,9 @@ async function handleRunAudit(msg) {
 }
 
 async function handleDetectPageContext() {
-  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  const activeTab = tabs[0];
-  if (!activeTab || typeof activeTab.id !== "number" || !isSupportedPageUrl(activeTab.url)) {
-    return {
-      product_category: "general_goods",
-      tech_subtype: "general_goods",
-      title: "",
-    };
+  const activeTab = await getActiveTab();
+  if (!activeTab || !isSupportedPageUrl(activeTab.url)) {
+    return { product_category: "general_goods", title: "" };
   }
   try {
     const resp = await sendTabMessageWithInjection(activeTab.id, {
@@ -600,7 +379,6 @@ async function handleDetectPageContext() {
   } catch (_err) {}
   return {
     product_category: "general_goods",
-    tech_subtype: "general_goods",
     title: activeTab.title || "",
   };
 }
