@@ -4,7 +4,43 @@
   }
   window.__GROUNDTRUTH_CONTENT_LOADED__ = true;
 
+  const DEFAULT_BACKEND_URL = "https://teamexewhackiesthackathon-production.up.railway.app";
+  const LEGACY_LOCAL_BACKEND_URL = "http://127.0.0.1:8000";
   const OVERLAY_HOST_ID = "gt-claim-overlay-host";
+
+  let cachedBackendUrl = DEFAULT_BACKEND_URL;
+
+  function normalizeBackendUrl(rawUrl) {
+    const cleaned = String(rawUrl || "").trim().replace(/\/+$/, "");
+    return cleaned || DEFAULT_BACKEND_URL;
+  }
+
+  async function getBackendUrl() {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        const stored = await chrome.storage.local.get(["backendUrl", "railwayDefaultMigrated"]);
+        const rawSaved = String((stored && stored.backendUrl) || "").trim().replace(/\/+$/, "");
+        if (!stored || (!stored.railwayDefaultMigrated && rawSaved === LEGACY_LOCAL_BACKEND_URL)) {
+          cachedBackendUrl = DEFAULT_BACKEND_URL;
+          return DEFAULT_BACKEND_URL;
+        }
+        cachedBackendUrl = normalizeBackendUrl(rawSaved);
+        return cachedBackendUrl;
+      }
+    } catch (_err) {}
+    return cachedBackendUrl || DEFAULT_BACKEND_URL;
+  }
+
+  try {
+    getBackendUrl().catch(() => {});
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === "local" && changes && changes.backendUrl) {
+          cachedBackendUrl = normalizeBackendUrl(changes.backendUrl.newValue);
+        }
+      });
+    }
+  } catch (_storageInitErr) {}
 
   const PROMO_BULLET_RE =
     /\b(no\s+cost\s+emi|bank\s+offer|instant\s+discount|cashback|credit\s+card|free\s+delivery|fast\s+delivery|exchange\s+offer|gst\s+invoice|limited\s+time\s+deal|coupon|partner\s+offers?|pay\s+on\s+delivery|inclusive\s+of\s+all\s+taxes|easy\s+returns?|shipping\s+charges?)\b/i;

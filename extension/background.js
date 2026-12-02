@@ -1,4 +1,5 @@
-const DEFAULT_BACKEND_URL = "http://127.0.0.1:8000";
+const DEFAULT_BACKEND_URL = "https://teamexewhackiesthackathon-production.up.railway.app";
+const LEGACY_LOCAL_BACKEND_URL = "http://127.0.0.1:8000";
 
 const VALID_CATEGORIES = new Set([
   "cooling_appliance",
@@ -124,11 +125,13 @@ try {
       try {
         if (chrome.storage && chrome.storage.local) {
           chrome.storage.local
-            .get(["backendUrl"])
+            .get(["backendUrl", "railwayDefaultMigrated"])
             .then((stored) => {
-              if (!stored || !stored.backendUrl) {
+              const rawSaved = String((stored && stored.backendUrl) || "").trim().replace(/\/+$/, "");
+              const migrated = Boolean(stored && stored.railwayDefaultMigrated);
+              if (!rawSaved || (!migrated && rawSaved === LEGACY_LOCAL_BACKEND_URL)) {
                 chrome.storage.local
-                  .set({ backendUrl: DEFAULT_BACKEND_URL })
+                  .set({ backendUrl: DEFAULT_BACKEND_URL, railwayDefaultMigrated: true })
                   .catch(() => {});
               }
             })
@@ -150,11 +153,19 @@ async function getBackendUrl(overrideUrl) {
   try {
     if (overrideUrl && String(overrideUrl).trim()) {
       const normalized = normalizeBackendUrl(overrideUrl);
-      await chrome.storage.local.set({ backendUrl: normalized });
+      await chrome.storage.local.set({ backendUrl: normalized, railwayDefaultMigrated: true });
       return normalized;
     }
-    const stored = await chrome.storage.local.get(["backendUrl"]);
-    return normalizeBackendUrl(stored && stored.backendUrl);
+    const stored = await chrome.storage.local.get(["backendUrl", "railwayDefaultMigrated"]);
+    const rawSaved = String((stored && stored.backendUrl) || "").trim().replace(/\/+$/, "");
+    if (!stored || (!stored.railwayDefaultMigrated && rawSaved === LEGACY_LOCAL_BACKEND_URL)) {
+      await chrome.storage.local.set({
+        backendUrl: DEFAULT_BACKEND_URL,
+        railwayDefaultMigrated: true,
+      });
+      return DEFAULT_BACKEND_URL;
+    }
+    return normalizeBackendUrl(rawSaved);
   } catch (_err) {
     return DEFAULT_BACKEND_URL;
   }

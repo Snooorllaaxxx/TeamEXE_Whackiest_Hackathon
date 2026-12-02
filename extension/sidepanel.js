@@ -1,5 +1,6 @@
 (() => {
-  const DEFAULT_BACKEND_URL = "http://127.0.0.1:8000";
+  const DEFAULT_BACKEND_URL = "https://teamexewhackiesthackathon-production.up.railway.app";
+  const LEGACY_LOCAL_BACKEND_URL = "http://127.0.0.1:8000";
 
   const QUICK_ASK_PRESETS = {
     cooling_appliance: [
@@ -245,6 +246,27 @@
     return cleaned || DEFAULT_BACKEND_URL;
   }
 
+  async function getBackendUrl() {
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        const stored = await chrome.storage.local.get(["backendUrl", "railwayDefaultMigrated"]);
+        const rawSaved = String((stored && stored.backendUrl) || "").trim().replace(/\/+$/, "");
+        if (!stored || (!stored.railwayDefaultMigrated && rawSaved === LEGACY_LOCAL_BACKEND_URL)) {
+          await chrome.storage.local.set({
+            backendUrl: DEFAULT_BACKEND_URL,
+            railwayDefaultMigrated: true,
+          });
+          if (el.backendUrlInput) el.backendUrlInput.value = DEFAULT_BACKEND_URL;
+          return DEFAULT_BACKEND_URL;
+        }
+        if (rawSaved) {
+          return normalizeBackendUrl(rawSaved);
+        }
+      }
+    } catch (_err) {}
+    return normalizeBackendUrl(el.backendUrlInput && el.backendUrlInput.value);
+  }
+
   function isSafeHttpUrl(url) {
     try {
       const parsed = new URL(url);
@@ -434,7 +456,7 @@
       onQuery: async (queryText) => fetchSidePanelChatReply(queryText),
       getAudioUrl: async (cleanText) => {
         showAudioError("");
-        const backendUrl = normalizeBackendUrl(el.backendUrlInput.value);
+        const backendUrl = await getBackendUrl();
         const response = await fetch(`${backendUrl}/audio`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1223,7 +1245,7 @@
     el.chatAnswerText.textContent = `Checking scraped reviews for "${query}"...`;
     el.chatCitations.textContent = "";
 
-    const backendUrl = normalizeBackendUrl(el.backendUrlInput.value);
+    const backendUrl = await getBackendUrl();
 
     try {
       const activeProd = await resolveActiveTabProductContext();
@@ -1277,12 +1299,12 @@
    * Event Listeners & Initial Hydration
    * ===================================================================== */
   async function loadInitialState() {
+    const backendUrl = await getBackendUrl();
+    el.backendUrlInput.value = backendUrl;
     const stored = await chrome.storage.local.get([
-      "backendUrl",
       "latestAudit",
       "auditStatus",
     ]);
-    el.backendUrlInput.value = normalizeBackendUrl(stored.backendUrl);
 
     renderQuickAskChips("general_goods");
 
@@ -1376,7 +1398,7 @@
     event.preventDefault();
     const normalized = normalizeBackendUrl(el.backendUrlInput.value);
     el.backendUrlInput.value = normalized;
-    await chrome.storage.local.set({ backendUrl: normalized });
+    await chrome.storage.local.set({ backendUrl: normalized, railwayDefaultMigrated: true });
     el.backendStatus.textContent = `Saved backend URL: ${normalized}`;
     window.setTimeout(() => {
       el.backendStatus.textContent = "";
@@ -1389,9 +1411,10 @@
     setAuditLoading(true);
     if (voiceController) voiceController.stop();
 
-    const backendUrl = normalizeBackendUrl(el.backendUrlInput.value);
+    const typedVal = String(el.backendUrlInput.value || "").trim();
+    const backendUrl = typedVal ? normalizeBackendUrl(typedVal) : await getBackendUrl();
     el.backendUrlInput.value = backendUrl;
-    await chrome.storage.local.set({ backendUrl });
+    await chrome.storage.local.set({ backendUrl, railwayDefaultMigrated: true });
 
     try {
       const response = await callBackground("RUN_AUDIT", {
